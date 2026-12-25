@@ -6,7 +6,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fetchMonthlyFull, fetchWeeklyFull, nseToYahoo } from "../lib/yahoo";
+import { fetchMonthly, fetchWeeklyFull, nseToYahoo } from "../lib/yahoo";
 import { buildPanel, symbolSeries, type SymbolSeries } from "../lib/panel";
 import { mapLimit } from "../lib/shortlist";
 import { slugOf } from "../lib/shortlist";
@@ -51,7 +51,8 @@ async function main() {
     try {
       const [weekly, monthly] = await Promise.all([
         fetchWeeklyFull(nseToYahoo(symbol)),
-        fetchMonthlyFull(symbol),
+        // Same monthly series as the live Monthly tab, so the backtest and the shortlist agree.
+        fetchMonthly(symbol),
       ]);
       assertMonthly(monthly);
       return [symbol, symbolSeries(weekly, monthly), null];

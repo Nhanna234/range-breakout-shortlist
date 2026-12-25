@@ -126,17 +126,6 @@ export async function fetchMonthly(
   return toMonthBars(bars);
 }
 
-/**
- * Full monthly history for the backtest build, requested in five-year windows (about eight requests
- * per stock). Use this where the whole history matters; the live path uses fetchMonthly.
- */
-export async function fetchMonthlyFull(
-  symbol: string,
-  opts: { revalidateSeconds?: number } = {},
-): Promise<MonthBar[]> {
-  const bars = await fetchWindows(nseToYahoo(symbol), "1mo", opts.revalidateSeconds ?? 60 * 60 * 12);
-  return toMonthBars(bars);
-}
 
 /**
  * Five years of weekly history (enough for a 10-week EMA and a 52-week Sortino).
