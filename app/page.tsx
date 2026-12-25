@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { INDEX_NAMES } from "@/lib/universes";
+import SortableTable, { type Column } from "@/components/SortableTable";
+import { SORTINO_CAP } from "@/lib/weekly";
 
 type Row = {
   symbol: string;
@@ -28,10 +30,88 @@ type Response = {
   error?: string;
 };
 
+type WeeklyRow = {
+  symbol: string;
+  weeks: number;
+  latestWeek: string | null;
+  latestClose: number | null;
+  ema10: number | null;
+  pctAboveEma: number | null;
+  aboveEma: boolean;
+  sortino: number | null;
+  error?: string;
+};
+
+type WeeklyResponse = {
+  generatedAt: string;
+  total: number;
+  aboveEma: number;
+  failed: number;
+  rows: WeeklyRow[];
+  error?: string;
+};
+
+type Tab = "monthly" | "weekly";
+
 const fmt = (v: number | null | undefined, d = 2) =>
   v == null || !Number.isFinite(v) ? "—" : v.toLocaleString("en-IN", { maximumFractionDigits: d, minimumFractionDigits: d });
 
+const pct = (v: number | null | undefined) =>
+  v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`;
+
+// Column definitions are module-level so they are not rebuilt on every render.
+const MONTHLY_COLUMNS: Column<Row>[] = [
+  { key: "symbol", label: "Symbol", value: (r) => r.symbol, render: (r) => <span className="font-medium">{r.symbol}</span> },
+  {
+    key: "onList",
+    label: "On list",
+    value: (r) => (r.error ? null : r.onList ? 1 : 0),
+    render: (r) => (r.error ? <span className="text-red-600">error</span> : r.onList ? "yes" : "no"),
+  },
+  { key: "level", label: "Level", align: "right", value: (r) => r.level ?? null, render: (r) => fmt(r.level) },
+  { key: "levelMonth", label: "Level month", value: (r) => r.levelMonth ?? null, render: (r) => r.levelMonth ?? "—" },
+  { key: "breakoutMonth", label: "Breakout", value: (r) => r.breakoutMonth ?? null, render: (r) => r.breakoutMonth ?? "—" },
+  { key: "consolidationMonths", label: "Base (m)", align: "right", value: (r) => r.consolidationMonths ?? null },
+  { key: "latestClose", label: "Close", align: "right", value: (r) => r.latestClose ?? null, render: (r) => fmt(r.latestClose) },
+  { key: "ema", label: "12M EMA", align: "right", value: (r) => r.ema ?? null, render: (r) => fmt(r.ema) },
+  { key: "pctAboveEma", label: "% vs EMA", align: "right", value: (r) => r.pctAboveEma ?? null, render: (r) => pct(r.pctAboveEma) },
+  {
+    key: "lastEvent",
+    label: "Last event",
+    value: (r) => r.error ?? r.lastEvent ?? null,
+    render: (r) => <span className="text-xs text-gray-600">{r.error ?? r.lastEvent ?? "—"}</span>,
+  },
+];
+
+type WeeklyView = WeeklyRow & { level: number | null; levelMonth: string | null; breakoutMonth: string | null };
+
+const WEEKLY_COLUMNS: Column<WeeklyView>[] = [
+  { key: "symbol", label: "Symbol", value: (r) => r.symbol, render: (r) => <span className="font-medium">{r.symbol}</span> },
+  { key: "latestWeek", label: "Last week", value: (r) => r.latestWeek, render: (r) => r.latestWeek ?? "—" },
+  { key: "latestClose", label: "Weekly close", align: "right", value: (r) => r.latestClose, render: (r) => fmt(r.latestClose) },
+  { key: "ema10", label: "10W EMA", align: "right", value: (r) => r.ema10, render: (r) => fmt(r.ema10) },
+  { key: "pctAboveEma", label: "% vs 10W EMA", align: "right", value: (r) => r.pctAboveEma, render: (r) => pct(r.pctAboveEma) },
+  {
+    key: "sortino",
+    label: "Sortino (52W)",
+    align: "right",
+    value: (r) => r.sortino,
+    render: (r) => (r.sortino == null ? "—" : r.sortino >= SORTINO_CAP ? `${SORTINO_CAP}+` : fmt(r.sortino)),
+  },
+  { key: "weeks", label: "Weeks of data", align: "right", value: (r) => r.weeks },
+  { key: "level", label: "Monthly level", align: "right", value: (r) => r.level, render: (r) => fmt(r.level) },
+  { key: "levelMonth", label: "Level month", value: (r) => r.levelMonth, render: (r) => r.levelMonth ?? "—" },
+  { key: "breakoutMonth", label: "Breakout", value: (r) => r.breakoutMonth, render: (r) => r.breakoutMonth ?? "—" },
+  {
+    key: "error",
+    label: "Error",
+    value: (r) => r.error ?? null,
+    render: (r) => (r.error ? <span className="text-xs text-red-600">{r.error}</span> : "—"),
+  },
+];
+
 export default function Page() {
+  const [tab, setTab] = useState<Tab>("monthly");
   const [index, setIndex] = useState<string>("Nifty 50");
   const [data, setData] = useState<Response | null>(null);
   const [loading, setLoading] = useState(false);
@@ -41,6 +121,11 @@ export default function Page() {
   const [breakoutWindow, setBreakoutWindow] = useState(12);
   const [reentry, setReentry] = useState(3);
 
+  const [weekly, setWeekly] = useState<WeeklyResponse | null>(null);
+  const [weeklyLoading, setWeeklyLoading] = useState(false);
+  const [weeklyOnlyAbove, setWeeklyOnlyAbove] = useState(true);
+
+  // Monthly shortlist for the selected index and settings.
   useEffect(() => {
     setLoading(true);
     setData(null);
@@ -57,7 +142,38 @@ export default function Page() {
       .finally(() => setLoading(false));
   }, [index, minBase, breakoutWindow, reentry]);
 
-  const rows = useMemo(() => {
+  // Weekly checks for the stocks that are on the monthly list. Runs when that tab is open.
+  useEffect(() => {
+    if (tab !== "weekly" || !data || data.error) return;
+    const symbols = data.rows.filter((r) => r.onList).map((r) => r.symbol);
+    setWeekly(null);
+    if (symbols.length === 0) {
+      setWeekly({ generatedAt: "", total: 0, aboveEma: 0, failed: 0, rows: [] });
+      return;
+    }
+    let cancelled = false;
+    setWeeklyLoading(true);
+    fetch("/api/weekly", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbols }),
+    })
+      .then((r) => r.json())
+      .then((j: WeeklyResponse) => {
+        if (!cancelled) setWeekly(j);
+      })
+      .catch((e) => {
+        if (!cancelled) setWeekly({ generatedAt: "", total: 0, aboveEma: 0, failed: 0, rows: [], error: String(e) });
+      })
+      .finally(() => {
+        if (!cancelled) setWeeklyLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, data]);
+
+  const monthlyRows = useMemo(() => {
     if (!data?.rows) return [];
     return data.rows.filter(
       (r) =>
@@ -66,9 +182,28 @@ export default function Page() {
     );
   }, [data, onlyOnList, query]);
 
+  const weeklyRows = useMemo<WeeklyView[]>(() => {
+    if (!weekly?.rows) return [];
+    const monthly = new Map((data?.rows ?? []).map((r) => [r.symbol, r]));
+    return weekly.rows
+      .filter(
+        (r) =>
+          (!weeklyOnlyAbove || r.aboveEma) &&
+          (query === "" || r.symbol.toUpperCase().includes(query.toUpperCase())),
+      )
+      .map((r) => {
+        const m = monthly.get(r.symbol);
+        return { ...r, level: m?.level ?? null, levelMonth: m?.levelMonth ?? null, breakoutMonth: m?.breakoutMonth ?? null };
+      })
+      // Default ranking: highest Sortino first. Stocks with no Sortino go last.
+      .sort((a, b) => (b.sortino ?? -Infinity) - (a.sortino ?? -Infinity));
+  }, [weekly, data, weeklyOnlyAbove, query]);
+
+  const WEEKLY_DEFAULT_SORT = { key: "sortino", dir: "desc" as const };
+
   function downloadCsv() {
     const header = ["Symbol", "On list", "Level", "Level month", "Breakout month", "Consolidation months", "Latest month", "Latest close", "12M EMA", "% above EMA", "Last event", "Error"];
-    const lines = rows.map((r) =>
+    const lines = monthlyRows.map((r) =>
       [r.symbol, r.onList ? "yes" : "no", r.level ?? "", r.levelMonth ?? "", r.breakoutMonth ?? "", r.consolidationMonths ?? "", r.latestMonth ?? "", r.latestClose ?? "", r.ema ?? "", r.pctAboveEma?.toFixed(1) ?? "", (r.lastEvent ?? "").replace(/,/g, ";"), r.error ?? ""].join(","),
     );
     const blob = new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv" });
@@ -77,6 +212,16 @@ export default function Page() {
     a.download = `shortlist_${index.replace(/\s+/g, "_")}.csv`;
     a.click();
   }
+
+  const tabButton = (t: Tab, label: string) => (
+    <button
+      type="button"
+      onClick={() => setTab(t)}
+      className={`rounded-t border px-4 py-2 text-sm ${tab === t ? "border-b-white bg-white font-semibold" : "bg-gray-50 text-gray-600"}`}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <main className="mx-auto max-w-6xl p-6">
@@ -107,62 +252,74 @@ export default function Page() {
           Re-entry (months)
           <input type="number" className="ml-2 w-20 rounded border px-2 py-1" value={reentry} min={0} max={12} onChange={(e) => setReentry(Number(e.target.value))} />
         </label>
-        <label className="text-sm">
-          <input type="checkbox" className="mr-1" checked={onlyOnList} onChange={(e) => setOnlyOnList(e.target.checked)} />
-          Only on list
-        </label>
+        {tab === "monthly" ? (
+          <label className="text-sm">
+            <input type="checkbox" className="mr-1" checked={onlyOnList} onChange={(e) => setOnlyOnList(e.target.checked)} />
+            Only on list
+          </label>
+        ) : (
+          <label className="text-sm">
+            <input type="checkbox" className="mr-1" checked={weeklyOnlyAbove} onChange={(e) => setWeeklyOnlyAbove(e.target.checked)} />
+            Only close above 10W EMA
+          </label>
+        )}
         <input className="rounded border px-2 py-1 text-sm" placeholder="Search symbol" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <button className="rounded border px-3 py-1 text-sm" onClick={downloadCsv} disabled={!rows.length}>Download CSV</button>
+        {tab === "monthly" && (
+          <button className="rounded border px-3 py-1 text-sm" onClick={downloadCsv} disabled={!monthlyRows.length}>Download CSV</button>
+        )}
       </div>
 
-      {loading && <p className="mt-6 text-sm text-gray-600">Loading {index}… first run can take a minute for large indices.</p>}
-      {data?.error && <p className="mt-6 text-sm text-red-600">{data.error}</p>}
+      <div className="mt-6 flex gap-1 border-b">
+        {tabButton("monthly", "Monthly shortlist")}
+        {tabButton("weekly", "Weekly: above 10W EMA")}
+      </div>
 
-      {data && !data.error && (
-        <p className="mt-4 text-sm text-gray-700">
-          {data.onList} on list out of {data.total} · {data.failed} failed to load · generated {new Date(data.generatedAt).toLocaleString("en-IN")}
-        </p>
+      {tab === "monthly" && (
+        <>
+          {loading && <p className="mt-6 text-sm text-gray-600">Loading {index}… first run can take a minute for large indices.</p>}
+          {data?.error && <p className="mt-6 text-sm text-red-600">{data.error}</p>}
+
+          {data && !data.error && (
+            <p className="mt-4 text-sm text-gray-700">
+              {data.onList} on list out of {data.total} · {data.failed} failed to load · generated {new Date(data.generatedAt).toLocaleString("en-IN")}
+            </p>
+          )}
+
+          {monthlyRows.length > 0 && (
+            <SortableTable rows={monthlyRows} columns={MONTHLY_COLUMNS} rowKey={(r) => r.symbol} />
+          )}
+
+          {data && !data.error && monthlyRows.length === 0 && !loading && (
+            <p className="mt-6 text-sm text-gray-600">No rows to show with the current filters.</p>
+          )}
+        </>
       )}
 
-      {rows.length > 0 && (
-        <div className="mt-3 overflow-x-auto">
-          <table className="w-full border-collapse text-sm">
-            <thead>
-              <tr className="border-b text-left">
-                <th className="py-2 pr-3">Symbol</th>
-                <th className="pr-3">On list</th>
-                <th className="pr-3 text-right">Level</th>
-                <th className="pr-3">Level month</th>
-                <th className="pr-3">Breakout</th>
-                <th className="pr-3 text-right">Base (m)</th>
-                <th className="pr-3 text-right">Close</th>
-                <th className="pr-3 text-right">12M EMA</th>
-                <th className="pr-3 text-right">% vs EMA</th>
-                <th className="pr-3">Last event</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.symbol} className="border-b">
-                  <td className="py-1 pr-3 font-medium">{r.symbol}</td>
-                  <td className="pr-3">{r.error ? <span className="text-red-600">error</span> : r.onList ? "yes" : "no"}</td>
-                  <td className="pr-3 text-right">{fmt(r.level)}</td>
-                  <td className="pr-3">{r.levelMonth ?? "—"}</td>
-                  <td className="pr-3">{r.breakoutMonth ?? "—"}</td>
-                  <td className="pr-3 text-right">{r.consolidationMonths ?? "—"}</td>
-                  <td className="pr-3 text-right">{fmt(r.latestClose)}</td>
-                  <td className="pr-3 text-right">{fmt(r.ema)}</td>
-                  <td className="pr-3 text-right">{r.pctAboveEma == null ? "—" : `${r.pctAboveEma >= 0 ? "+" : ""}${r.pctAboveEma.toFixed(1)}%`}</td>
-                  <td className="pr-3 text-xs text-gray-600">{r.error ?? r.lastEvent ?? "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      {tab === "weekly" && (
+        <>
+          <p className="mt-4 text-sm text-gray-600">
+            Stocks on the monthly list whose last completed weekly close is above their 10-week EMA. Ranked by the annualised
+            Sortino ratio over the last 52 weeks (risk-free rate 0, target 0). Sortino values of {SORTINO_CAP} or more mean no down weeks in that period.
+          </p>
+          {!data && <p className="mt-6 text-sm text-gray-600">Loading the monthly list first…</p>}
+          {data?.error && <p className="mt-6 text-sm text-red-600">{data.error}</p>}
+          {weeklyLoading && <p className="mt-6 text-sm text-gray-600">Fetching weekly prices for the monthly list… this can take a minute.</p>}
+          {weekly?.error && <p className="mt-6 text-sm text-red-600">{weekly.error}</p>}
 
-      {data && !data.error && rows.length === 0 && !loading && (
-        <p className="mt-6 text-sm text-gray-600">No rows to show with the current filters.</p>
+          {weekly && !weekly.error && !weeklyLoading && (
+            <p className="mt-4 text-sm text-gray-700">
+              {weekly.aboveEma} of {weekly.total} monthly-list stocks close above the 10W EMA · {weekly.failed} failed to load · generated {weekly.generatedAt ? new Date(weekly.generatedAt).toLocaleString("en-IN") : "—"}
+            </p>
+          )}
+
+          {weeklyRows.length > 0 && (
+            <SortableTable rows={weeklyRows} columns={WEEKLY_COLUMNS} rowKey={(r) => r.symbol} defaultSort={WEEKLY_DEFAULT_SORT} />
+          )}
+
+          {weekly && !weekly.error && !weeklyLoading && weeklyRows.length === 0 && (
+            <p className="mt-6 text-sm text-gray-600">No stocks to show with the current filters.</p>
+          )}
+        </>
       )}
     </main>
   );

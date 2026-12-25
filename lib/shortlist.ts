@@ -1,8 +1,10 @@
 // Shared screening logic for the live API route and the daily snapshot script.
 import { evaluateShortlist, type EngineParams, type ShortlistResult } from "./engine";
-import { fetchMonthly } from "./yahoo";
+import { fetchMonthly, fetchWeekly } from "./yahoo";
+import { weeklyMetrics, type WeeklyMetrics } from "./weekly";
 
 export type Row = ShortlistResult & { symbol: string; error?: string };
+export type WeeklyRow = WeeklyMetrics & { symbol: string; error?: string };
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
@@ -34,6 +36,19 @@ export async function screenSymbols(
     }
   });
   return new Map(results.map((r) => [r.symbol, r]));
+}
+
+/** Weekly checks (10W EMA, 52W Sortino) for each unique symbol, in input order. */
+export async function screenWeekly(symbols: string[], concurrency = 8): Promise<WeeklyRow[]> {
+  const unique = [...new Set(symbols)];
+  return mapLimit(unique, concurrency, async (symbol): Promise<WeeklyRow> => {
+    try {
+      const bars = await fetchWeekly(symbol);
+      return { symbol, ...weeklyMetrics(bars) };
+    } catch (e) {
+      return { symbol, error: (e as Error).message, ...weeklyMetrics([]) };
+    }
+  });
 }
 
 /** Rows for one index, sorted: on-list first, then by % above the 12M EMA. */

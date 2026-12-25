@@ -84,3 +84,13 @@ Returns one row per symbol with:
 - The current month is excluded because it is incomplete. A breakout in the current month will show up next month.
 - Yahoo adjusted closes are used. If Yahoo's adjustment is wrong for a stock, the level can be wrong too.
 - The app holds no state between requests. Each request recalculates the list from history.
+
+## Weekly tab
+
+The second tab takes the stocks on the monthly list (for the selected index and settings) and keeps those whose last completed weekly close is above their 10-week EMA. Weekly data comes from Yahoo Finance (5 years, weekly bars). The week still in progress is dropped, so the signal lags by up to a week.
+
+Ranking is by the annualised Sortino ratio over the last 52 weekly returns, with a risk-free rate of 0 and a target return of 0. Downside deviation counts every weekly return in the window, with positive returns treated as zero. A stock with no down weeks is shown as 99 (the cap), so the value stays finite in JSON.
+
+Weekly data is fetched live for the monthly list when the tab opens. It is not in the daily snapshot yet.
+
+Every column in both tables can be sorted by clicking its heading. Empty values always sort last.
