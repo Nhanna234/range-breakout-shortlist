@@ -232,7 +232,7 @@ export default function BacktestPanel() {
             </label>
           </div>
           <div className="text-sm text-gray-700">
-            Rebalance: weekly · Weighting: equal · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+            Rebalance: monthly (last weekly close of each month) · Exit: weekly close below 10W EMA, replaced at once · Weighting: equal · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -261,8 +261,9 @@ export default function BacktestPanel() {
           <p><strong>Universe:</strong> the stocks in the selected index, using today&apos;s constituent list.</p>
           <p><strong>Eligibility each week:</strong> the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week) <em>and</em> its last completed weekly close is above its 10-week EMA.</p>
           <p><strong>Ranking:</strong> eligible stocks are sorted by the annualised 52-week Sortino ratio, with a risk-free rate of 6.5% a year.</p>
-          <p><strong>Portfolio:</strong> the top {picks} stocks, each {(100 / picks).toFixed(0)}% of the portfolio. Any unfilled slots are parked in LiquidBees.</p>
-          <p><strong>Timing:</strong> the signal is taken at the close of week <em>t</em>. Trades are made at the close of week <em>t+1</em>. Rebalancing happens every week.</p>
+          <p><strong>Monthly rebalance:</strong> at the last weekly close of each calendar month, the portfolio is rebuilt to the top {picks} eligible stocks, each {(100 / picks).toFixed(0)}% of the portfolio. Any unfilled slots are parked in LiquidBees.</p>
+          <p><strong>Exit and replacement:</strong> every week, a held stock whose weekly close is below its 10-week EMA is sold. Its proceeds buy the highest-ranked eligible stock that is not already held. If there is none, the cash is parked in LiquidBees. Nothing else changes between month-ends.</p>
+          <p><strong>Timing:</strong> the signal is taken at the close of week <em>t</em>. Trades are made at the close of week <em>t+1</em>.</p>
           <p><strong>Costs:</strong> STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those charges, and the ₹15.34 DP charge per stock sold. Brokerage on delivery is zero. Check these rates against Zerodha&apos;s charges page.</p>
           <p><strong>Benchmarks:</strong> Nifty 50 and Nifty 500 price indices (dividends excluded), bought and held from the start date.</p>
           <p className="rounded border border-amber-300 bg-amber-50 p-3">
@@ -298,9 +299,11 @@ export default function BacktestPanel() {
                 <SortableTable rows={r.holdings} columns={HOLDING_COLUMNS} rowKey={(h) => h.symbol} defaultSort={{ key: "weight", dir: "desc" }} />
               </div>
               <div>
-                <h2 className="font-semibold">Signal for the next week</h2>
+                <h2 className="font-semibold">Next trade (from the close of {r.weeks[r.weeks.length - 1]})</h2>
                 <p className="text-sm text-gray-700">
-                  {r.nextPicks.length} stocks qualify. {r.nextParkedWeight > 0 ? `${(r.nextParkedWeight * 100).toFixed(0)}% goes to LiquidBees.` : "All slots are filled."}
+                  {r.nextAction.kind === "hold" && "No trade: no holding is below its 10-week EMA and this is not a month-end."}
+                  {r.nextAction.kind === "rebalance" && `Month-end rebalance: buy ${r.nextAction.buys.length} of ${picks} slots, equal weight. Unfilled slots go to LiquidBees.`}
+                  {r.nextAction.kind === "replace" && `Exit ${r.nextAction.exits.join(", ")} (close below 10-week EMA). Buy ${r.nextAction.buys.length ? r.nextAction.buys.join(", ") : "nothing, as no eligible stock is free"} with the proceeds.`}
                 </p>
                 <SortableTable rows={r.nextPicks} columns={PICK_COLUMNS} rowKey={(p) => p.symbol} defaultSort={{ key: "score", dir: "desc" }} />
               </div>

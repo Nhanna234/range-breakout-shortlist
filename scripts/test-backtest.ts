@@ -1,6 +1,6 @@
 // Tests for the backtest simulation, costs and metrics. Run with: npm test
 import assert from "node:assert/strict";
-import { runBacktest, computeMetrics, PARK, type Panel } from "../lib/backtest";
+import { runBacktest, computeMetrics, computeEmas, isMonthEnd, PARK, type Panel } from "../lib/backtest";
 import { buyCost, sellCost } from "../lib/costs";
 
 let passed = 0;
@@ -10,7 +10,7 @@ function test(name: string, fn: () => void) {
   console.log(`ok - ${name}`);
 }
 
-/** N consecutive Monday keys starting 2020-01-06. */
+/** N consecutive Monday keys starting 2020-01-06. Weeks 0-3 are January, 4-7 February, 8-11 March. */
 function weeks(n: number): string[] {
   const out: string[] = [];
   const d = new Date(Date.UTC(2020, 0, 6));
@@ -21,7 +21,7 @@ function weeks(n: number): string[] {
   return out;
 }
 
-function panelWith(stocks: Record<string, { close: number[]; score: (number | null)[] }>, lb: number[], n: number): Panel {
+function panelWith(stocks: Record<string, { close: (number | null)[]; score: (number | null)[] }>, lb: number[], n: number): Panel {
   return {
     index: "test",
     generatedAt: "",
@@ -33,13 +33,15 @@ function panelWith(stocks: Record<string, { close: number[]; score: (number | nu
 }
 
 const N = 12;
+const W = weeks(N);
 const params = (costs: boolean, picks = 1) => ({
-  start: weeks(N)[0],
-  end: weeks(N)[N - 1],
+  start: W[0],
+  end: W[N - 1],
   capital: 100000,
   picks,
   costs,
 });
+const flat = Array(N).fill(100);
 
 test("buy and sell costs match hand calculation", () => {
   // Buy 1 lakh: STT 100 + stamp 15 + (exchange 2.97 + SEBI 1.00) x 1.18 GST = 118.62
@@ -51,25 +53,38 @@ test("buy and sell costs match hand calculation", () => {
   assert.equal(buyCost(0), 0);
 });
 
+test("month-end detection: the last weekly bar of a month", () => {
+  assert.equal(isMonthEnd(W, 3), true); // 27 Jan; next Monday is 3 Feb
+  assert.equal(isMonthEnd(W, 2), false); // 20 Jan; next Monday is 27 Jan
+  assert.equal(isMonthEnd(W, 7), true); // 24 Feb; next Monday is 2 Mar
+});
+
+test("the 10W EMA of a stock uses only its own weekly closes, seeded with the first close", () => {
+  const panel = panelWith({ AAA: { close: [100, null, 110, ...Array(N - 3).fill(110)], score: Array(N).fill(1) } }, flat, N);
+  const e = computeEmas(panel).AAA;
+  assert.equal(e[0], 100);
+  assert.equal(e[1], null);
+  const alpha = 2 / 11;
+  assert.ok(Math.abs(e[2]! - (100 + alpha * 10)) < 1e-9, `ema ${e[2]}`);
+});
+
 test("with costs off and flat prices, the portfolio keeps its value", () => {
-  const flat = Array(N).fill(100);
   const res = runBacktest(panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N), params(false));
   for (const v of res.equity) assert.ok(Math.abs(v - 100000) < 1e-6, `equity ${v}`);
   assert.equal(res.totalCost, 0);
 });
 
-test("one eligible stock rising 1% a week: equity follows the stock after the first trade", () => {
-  // Signal at week 0, trade at close of week 1. Start value is in LiquidBees (flat).
+test("one eligible stock rising 1% a week: equity follows the stock from the first month-end buy", () => {
+  // Month-end at week 3 (27 Jan): the stock is bought at the close of week 4. Before that: LiquidBees (flat).
   const aaa = Array.from({ length: N }, (_, i) => 100 * Math.pow(1.01, i));
-  const res = runBacktest(panelWith({ AAA: { close: aaa, score: Array(N).fill(1) } }, Array(N).fill(100), N), params(false));
-  const expected = 100000 * (aaa[N - 1] / aaa[1]);
-  // Week 0 is in LiquidBees (flat), so the first 1% move is missed: compare from week 1.
+  const res = runBacktest(panelWith({ AAA: { close: aaa, score: Array(N).fill(1) } }, flat, N), params(false));
+  const expected = 100000 * (aaa[N - 1] / aaa[4]);
   assert.ok(Math.abs(res.endValue - expected) / expected < 0.001, `end ${res.endValue} vs ${expected}`);
 });
 
 test("costs reduce the ending value and are reported", () => {
   const aaa = Array.from({ length: N }, (_, i) => 100 * Math.pow(1.01, i));
-  const panel = panelWith({ AAA: { close: aaa, score: Array(N).fill(1) } }, Array(N).fill(100), N);
+  const panel = panelWith({ AAA: { close: aaa, score: Array(N).fill(1) } }, flat, N);
   const free = runBacktest(panel, params(false));
   const paid = runBacktest(panel, params(true));
   assert.ok(paid.totalCost > 0);
@@ -81,18 +96,16 @@ test("costs reduce the ending value and are reported", () => {
 
 test("unfilled slots are parked in LiquidBees", () => {
   // Two slots, one eligible stock: half in AAA, half in LiquidBees.
-  const aaa = Array(N).fill(100);
-  const res = runBacktest(panelWith({ AAA: { close: aaa, score: Array(N).fill(1) } }, Array(N).fill(100), N), params(false, 2));
+  const res = runBacktest(panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N), params(false, 2));
   const park = res.holdings.find((h) => h.symbol === PARK);
   const stock = res.holdings.find((h) => h.symbol === "AAA");
   assert.ok(park && stock, "both positions held");
   assert.ok(Math.abs(park!.weight - 0.5) < 0.01, `park weight ${park!.weight}`);
   assert.ok(Math.abs(stock!.weight - 0.5) < 0.01, `stock weight ${stock!.weight}`);
-  assert.equal(res.nextParkedWeight, 0.5);
+  assert.deepEqual(res.nextAction, { kind: "hold" }); // 11 Mar is not a month-end and nothing is below its EMA
 });
 
-test("the best-scored stocks are chosen when there are more candidates than slots", () => {
-  const flat = Array(N).fill(100);
+test("the best-scored stocks are chosen at a month-end when there are more candidates than slots", () => {
   const panel = panelWith(
     {
       LOW: { close: flat, score: Array(N).fill(0.5) },
@@ -102,14 +115,77 @@ test("the best-scored stocks are chosen when there are more candidates than slot
     flat,
     N,
   );
-  const res = runBacktest(panel, params(false, 2));
+  // End on 24 Feb, a month-end, so the next action is the month-end rebalance.
+  const res = runBacktest(panel, { ...params(false, 2), end: W[7] });
+  assert.deepEqual(res.nextAction, { kind: "rebalance", buys: ["HIGH", "MID"] });
   assert.deepEqual(res.nextPicks.map((p) => p.symbol), ["HIGH", "MID"]);
 });
 
+test("between month-ends the portfolio does not change, even when the ranking does", () => {
+  // Picks = 1. A ranks first until week 3, then C jumps to the top in mid-February (week 5). No stock closes
+  // below its EMA, so trading only happens at month-ends: 27 Jan (buy A, executed 3 Feb) and 24 Feb (buy C, executed 2 Mar).
+  const panel = panelWith(
+    {
+      AAA: { close: flat, score: Array(N).fill(3) },
+      BBB: { close: flat, score: Array(N).fill(2) },
+      CCC: { close: flat, score: [1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 5, 5] },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 1));
+  const weeksTraded = [...new Set(res.trades.map((t) => t.week))].sort();
+  assert.deepEqual(weeksTraded, [W[0], W[4], W[8]]);
+  const toC = res.trades.filter((t) => t.symbol === "CCC" && t.side === "BUY");
+  assert.equal(toC.length, 1);
+  assert.equal(toC[0].week, W[8]);
+});
+
+test("a stock that closes below its 10W EMA is sold and replaced by the strongest eligible stock not held", () => {
+  // Picks = 2. A is bought at the 27 Jan month-end with B. A falls to 50 in week 6 (17 Feb), below its EMA.
+  // Week 6 is not a month-end, so A is replaced at once: the highest-ranked stock not held is C (not D, not B).
+  const aaa = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const aScore: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null]; // ineligible once below EMA
+  const panel = panelWith(
+    {
+      AAA: { close: aaa, score: aScore },
+      BBB: { close: flat, score: Array(N).fill(2) },
+      CCC: { close: flat, score: Array(N).fill(1) },
+      DDD: { close: flat, score: Array(N).fill(0.5) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 2));
+  const replaceWeek = res.trades.filter((t) => t.week === W[7]);
+  const sold = replaceWeek.filter((t) => t.side === "SELL");
+  const bought = replaceWeek.filter((t) => t.side === "BUY" && t.symbol !== PARK);
+  assert.deepEqual(sold.map((t) => t.symbol), ["AAA"]);
+  assert.ok(Math.abs(sold[0].value - 25000) < 1, `sold ${sold[0].value}`);
+  assert.deepEqual(bought.map((t) => t.symbol), ["CCC"]);
+  assert.ok(Math.abs(bought[0].value - 25000) < 1, `bought ${bought[0].value}`);
+  // BBB was not touched by the replacement.
+  assert.equal(res.trades.filter((t) => t.symbol === "BBB" && t.week === W[7]).length, 0);
+});
+
+test("an exit with no eligible replacement parks the proceeds in LiquidBees", () => {
+  // Picks = 1, only AAA is ever eligible. It is bought at the 27 Jan month-end and falls to 50 in week 6.
+  const aaa = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const panel = panelWith(
+    { AAA: { close: aaa, score: [3, 3, 3, 3, 3, 3, null, null, null, null, null, null] } },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 1));
+  assert.equal(res.holdings.find((h) => h.symbol === "AAA"), undefined, "AAA is sold");
+  const park = res.holdings.find((h) => h.symbol === PARK);
+  assert.ok(park && Math.abs(park.weight - 1) < 1e-9, `park weight ${park?.weight}`);
+  assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
+});
+
 test("a date range that is too short is rejected", () => {
-  const flat = Array(N).fill(100);
   const panel = panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N);
-  assert.throws(() => runBacktest(panel, { ...params(false), start: weeks(N)[5], end: weeks(N)[6] }), /longer date range/);
+  assert.throws(() => runBacktest(panel, { ...params(false), start: W[5], end: W[6] }), /longer date range/);
 });
 
 test("annual CAGR of 1% a week matches 1.01^52 - 1", () => {
