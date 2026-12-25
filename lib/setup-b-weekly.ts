@@ -20,8 +20,8 @@ export const SETUP_B_WEEKLY = {
   kMax: 4,
   slopeWindow: 10, // EMA slope measured over 10 weeks, before the signal week
   slopeMin: 0.06, // slope must be strictly above +6%
-  lowVsEmaMin: -0.05, // signal week's low within -5% .. +2% of that week's EMA
-  lowVsEmaMax: 0.02,
+  lowVsEmaMin: -0.05, // signal week's low within -5% .. 0% of that week's EMA
+  lowVsEmaMax: 0.0,
   minWeeklyReturn: 0.05, // weekly return at least +5%
   minClosingRange: 0.6, // (close - low) / (high - low) at least 0.60
   lowLookback: 52, // 52-week low includes the signal week
