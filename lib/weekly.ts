@@ -16,6 +16,9 @@ export interface WeekBar {
   close: number;
   /** Opening price of the week's first trading day, split-adjusted. Null or absent if unknown. */
   open?: number | null;
+  /** High and low of the week, split-adjusted. Null or absent if unknown. */
+  high?: number | null;
+  low?: number | null;
 }
 
 export interface WeeklyMetrics {

@@ -1,15 +1,23 @@
-// Builds the weekly panel the backtest runs on: per stock, the weekly close and the score
-// (Sortino) for each week in which the stock is eligible. Eligible means: on the monthly
-// shortlist as of the last completed month before that week, and weekly close above the 10W EMA.
+// Builds the weekly panel the backtest runs on. Per stock and per week it stores the values the entry and exit
+// rules need, so the browser only applies the user's thresholds:
+//   close, open       weekly close, and the opening price of the week's first trading day
+//   sortino           52-week Sortino ratio (raw, before any threshold)
+//   rsi               Wilder RSI(14) on weekly closes
+//   ratio             weekly close / lowest weekly low of the previous 52 weeks
+//   reversal          1 if the week is a reversal candle at the 10W EMA on the monthly shortlist (see lib/signals.ts)
 import { DEFAULT_PARAMS, ema, evaluateShortlist, type MonthBar } from "./engine";
 import { sortinoAt, WEEKLY_EMA_SPAN, type WeekBar } from "./weekly";
+import { low52Ratio, reversalFlag, rsiSeries } from "./signals";
 import type { Panel } from "./backtest";
 
 export interface SymbolSeries {
   weeks: string[];
   close: (number | null)[];
   open: (number | null)[];
-  score: (number | null)[];
+  sortino: (number | null)[];
+  rsi: (number | null)[];
+  ratio: (number | null)[];
+  reversal: (number | null)[];
 }
 
 /** Index of the latest month strictly before `month` ("YYYY-MM"), or -1. Months must be ascending. */
@@ -30,43 +38,50 @@ function latestMonthBefore(months: string[], month: string): number {
 }
 
 /**
- * Per-week series for one stock. Returns null if the stock is never eligible,
+ * Per-week series for one stock. Returns null if the stock never has a reversal week,
  * since such a stock can never be bought and is left out of the panel.
+ * Throws if the weekly bars have no high and low (the panel cannot be built without them).
  */
 export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeries | null {
   if (weekly.length === 0 || monthly.length === 0) return null;
+  if (weekly.some((w) => w.high == null || w.low == null)) throw new Error("weekly high and low are missing");
 
   const onListByMonth: boolean[] = [];
   evaluateShortlist(monthly, DEFAULT_PARAMS, onListByMonth);
   const months = monthly.map((b) => b.month);
 
   const closes = weekly.map((w) => w.close);
+  const highs = weekly.map((w) => w.high ?? null);
+  const lows = weekly.map((w) => w.low ?? null);
   const ema10 = ema(closes, WEEKLY_EMA_SPAN);
+  const rsi = rsiSeries(closes);
+  const ratio = low52Ratio(closes, lows);
 
   const weeks: string[] = [];
   const close: (number | null)[] = [];
   const open: (number | null)[] = [];
-  const score: (number | null)[] = [];
-  let anyEligible = false;
+  const sortino: (number | null)[] = [];
+  const reversal: (number | null)[] = [];
+  let anyReversal = false;
   for (let w = 0; w < weekly.length; w++) {
     const k = latestMonthBefore(months, weekly[w].week.slice(0, 7));
-    const onList = k >= 0 && onListByMonth[k];
-    const sortino = sortinoAt(closes, w);
-    const eligible = onList && closes[w] > ema10[w] && sortino != null;
+    const listed = k >= 0 && onListByMonth[k];
+    const flag = reversalFlag(listed, closes[w], highs[w], lows[w], ema10[w]);
     weeks.push(weekly[w].week);
     close.push(closes[w]);
     open.push(weekly[w].open ?? null);
-    score.push(eligible ? sortino : null);
-    if (eligible) anyEligible = true;
+    sortino.push(sortinoAt(closes, w));
+    reversal.push(flag);
+    if (flag === 1) anyReversal = true;
   }
-  return anyEligible ? { weeks, close, open, score } : null;
+  return anyReversal ? { weeks, close, open, sortino, rsi, ratio, reversal } : null;
 }
 
-const round = (v: number | null, d: number) => (v == null ? null : Number(v.toFixed(d)));
+const round = (v: number | null | undefined, d: number) => (v == null ? null : Number(v.toFixed(d)));
 
 /**
  * Aligns the series of one index's stocks, plus LiquidBees and the benchmarks, onto one week
- * calendar. Stocks without an eligible week are left out.
+ * calendar. Stocks without a reversal week are left out.
  */
 export function buildPanel(
   index: string,
@@ -98,16 +113,23 @@ export function buildPanel(
   const stocks: Panel["stocks"] = {};
   for (const sym of included) {
     const s = series.get(sym)!;
-    const close: (number | null)[] = new Array(weeks.length).fill(null);
-    const open: (number | null)[] = new Array(weeks.length).fill(null);
-    const score: (number | null)[] = new Array(weeks.length).fill(null);
+    const fill = () => new Array<number | null>(weeks.length).fill(null);
+    const close = fill();
+    const open = fill();
+    const sortino = fill();
+    const rsi = fill();
+    const ratio = fill();
+    const reversal = fill();
     for (let i = 0; i < s.weeks.length; i++) {
       const p = pos.get(s.weeks[i])!;
       close[p] = round(s.close[i], 2);
       open[p] = round(s.open[i], 2);
-      score[p] = round(s.score[i], 4);
+      sortino[p] = round(s.sortino[i], 3);
+      rsi[p] = round(s.rsi[i], 1);
+      ratio[p] = round(s.ratio[i], 3);
+      reversal[p] = s.reversal[i];
     }
-    stocks[sym] = { close, open, score };
+    stocks[sym] = { close, open, sortino, rsi, ratio, reversal };
   }
 
   const benchOut: Record<string, (number | null)[]> = {};

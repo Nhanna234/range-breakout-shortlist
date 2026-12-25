@@ -1,6 +1,7 @@
 // Tests for the backtest simulation, costs and metrics. Run with: npm test
 import assert from "node:assert/strict";
 import { runBacktest, computeMetrics, computeEmas, isMonthEnd, PARK, type Panel } from "../lib/backtest";
+import { low52Ratio, reversalFlag, rsiSeries } from "../lib/signals";
 import { buyCost, sellCost } from "../lib/costs";
 
 let passed = 0;
@@ -21,12 +22,25 @@ function weeks(n: number): string[] {
   return out;
 }
 
+/**
+ * score: the test's stand-in for the entry signal. A non-null score makes the week a reversal candle, and the score
+ * is also the Sortino and the ratio, so a higher score ranks higher. RSI is 60 in every week.
+ */
 type Series = { close: (number | null)[]; score: (number | null)[]; open?: (number | null)[] };
 
 /** Panel for tests. Opens default to the closes, so prices do not move between a signal and its execution. */
 function panelWith(stocks: Record<string, Series>, lb: number[], n: number): Panel {
   const full: Panel["stocks"] = {};
-  for (const [sym, s] of Object.entries(stocks)) full[sym] = { close: s.close, score: s.score, open: s.open ?? s.close };
+  for (const [sym, s] of Object.entries(stocks)) {
+    full[sym] = {
+      close: s.close,
+      open: s.open ?? s.close,
+      sortino: s.score,
+      rsi: s.score.map((v) => (v == null ? null : 60)),
+      ratio: s.score,
+      reversal: s.score.map((v) => (v == null ? 0 : 1)),
+    };
+  }
   return {
     index: "test",
     generatedAt: "",
@@ -40,12 +54,15 @@ function panelWith(stocks: Record<string, Series>, lb: number[], n: number): Pan
 
 const N = 12;
 const W = weeks(N);
+// Thresholds at zero, so the old tests keep their meaning. The threshold tests below set them explicitly.
 const params = (costs: boolean, picks = 1) => ({
   start: W[0],
   end: W[N - 1],
   capital: 100000,
   picks,
   costs,
+  minSortino: 0,
+  minRsi: 0,
 });
 const flat = Array(N).fill(100);
 
@@ -131,12 +148,14 @@ test("a trade signalled at a week's close executes at the next week's open", () 
   const res = runBacktest(panel, params(false, 1));
   const buy = res.trades.find((t) => t.symbol === "AAA" && t.side === "BUY")!;
   assert.equal(buy.week, W[4]);
-  assert.ok(Math.abs(buy.value - 100000) < 1e-6);
+  // Whole shares: 1,00,000 buys 833 shares at 120 (99,960); the 40 left over stays in cash.
+  assert.equal(buy.shares, 833);
+  assert.ok(Math.abs(buy.value - 833 * 120) < 1e-6, `bought ${buy.value}`);
   const sell = res.trades.find((t) => t.symbol === "AAA" && t.side === "SELL")!;
   assert.equal(sell.week, W[7]);
-  assert.ok(Math.abs(sell.value - (100000 / 120) * 40) < 1e-6, `sold ${sell.value}`);
-  // 833.33 shares sold at 40 is 33,333; the rest is LiquidBees at the flat price.
-  assert.ok(Math.abs(res.endValue - (100000 / 120) * 40) < 1, `end ${res.endValue}`);
+  assert.ok(Math.abs(sell.value - 833 * 40) < 1e-6, `sold ${sell.value}`);
+  // Sale proceeds 33,320 plus the 40 in cash; LiquidBees buys 333 units at 100 (33,300) and 60 stays in cash.
+  assert.ok(Math.abs(res.endValue - 33360) < 1e-6, `end ${res.endValue}`);
 });
 
 test("at a month-end the best-scored stocks fill the empty slots, and the rest of the capital stays in LiquidBees", () => {
@@ -159,10 +178,9 @@ test("at a month-end the best-scored stocks fill the empty slots, and the rest o
   assert.deepEqual(res.nextAction, { kind: "hold" });
 });
 
-test("between month-ends a change in the ranking does not trade until the next month-end", () => {
-  // Picks = 1. A ranks first until week 3, then C jumps to the top in mid-February (week 5). No stock closes
-  // below its EMA. Trades happen at 27 Jan (buy A, executed 3 Feb) and at 24 Feb (A is out of the top 1, so it is
-  // swapped for C, executed 2 Mar). Nothing traded in mid-February.
+test("a change in the ranking alone does not trade: Sortino is a filter, not a rank", () => {
+  // Picks = 1. A (score 3) is bought at the 27 Jan month-end. C jumps above it in mid-February (week 5), but A still
+  // passes the Sortino filter, so nothing is sold. Trades happen only at the first month-end (executed 3 Feb).
   const panel = panelWith(
     {
       AAA: { close: flat, score: Array(N).fill(3) },
@@ -174,20 +192,19 @@ test("between month-ends a change in the ranking does not trade until the next m
   );
   const res = runBacktest(panel, params(false, 1));
   const weeksTraded = [...new Set(res.trades.map((t) => t.week))].sort();
-  assert.deepEqual(weeksTraded, [W[0], W[4], W[8]]);
-  const toC = res.trades.filter((t) => t.symbol === "CCC" && t.side === "BUY");
-  assert.equal(toC.length, 1);
-  assert.equal(toC[0].week, W[8]);
+  assert.deepEqual(weeksTraded, [W[0], W[4]]);
+  assert.equal(res.trades.filter((t) => t.symbol === "CCC").length, 0);
 });
 
-test("at a month-end a holding outside the top N is swapped for the best unheld stock; the others are not resized", () => {
-  // Picks = 2. A and B are the top two until C overtakes B in mid-February. At the 24 Feb month-end (week 7) the
-  // ranking is C, A, B, so B is outside the top two and is sold at week 8. C, the best unheld stock, replaces it.
+test("at a month-end a holding whose Sortino falls to the threshold is sold, and the top candidate takes its slot", () => {
+  // Picks = 2. A and B are bought at the 27 Jan month-end (executed 3 Feb). B's Sortino drops to 0 in week 7 (the
+  // 24 Feb month-end), which is not above the threshold of 0, so B is sold at week 8. The best candidate not held
+  // is C (score 1), and it takes B's 50,000 at week 8.
   const panel = panelWith(
     {
       AAA: { close: flat, score: Array(N).fill(3) },
-      BBB: { close: flat, score: Array(N).fill(2) },
-      CCC: { close: flat, score: [1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 5, 5] },
+      BBB: { close: flat, score: [2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0] },
+      CCC: { close: flat, score: Array(N).fill(1) },
       DDD: { close: flat, score: Array(N).fill(0.5) },
     },
     flat,
@@ -198,7 +215,8 @@ test("at a month-end a holding outside the top N is swapped for the best unheld 
   assert.deepEqual(w8.filter((t) => t.side === "SELL").map((t) => t.symbol), ["BBB"]);
   assert.deepEqual(w8.filter((t) => t.side === "BUY").map((t) => t.symbol), ["CCC"]);
   assert.ok(Math.abs(w8.find((t) => t.side === "BUY")!.value - 50000) < 1);
-  // AAA was bought once (at the first month-end) and never resized.
+  assert.match(res.positions.find((p) => p.symbol === "BBB")!.exitReason, /Sortino not above 0 at month-end/);
+  // AAA passes the filter throughout, so it is bought once and never sold.
   assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "BUY").length, 1);
   assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "SELL").length, 0);
 });
@@ -285,13 +303,16 @@ test("with more exits than candidates, the one entrant takes all the cash raised
   const buys = w7.filter((t) => t.side === "BUY");
   assert.deepEqual(buys.map((t) => t.symbol), ["DDD"]);
   assert.ok(Math.abs(buys[0].value - 50000) < 1, `bought ${buys[0].value}`);
+  // Whole shares: D buys 500 at 100 (50,000) and keeps the 50 left over. Nothing is held in LiquidBees.
+  assert.equal(buys[0].shares, 500);
   assert.equal(res.holdings.find((h) => h.symbol === PARK), undefined);
-  assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
+  assert.ok(Math.abs(res.endValue - 50050) < 1e-6, `end ${res.endValue}`);
 });
 
 test("with two exits and two candidates, the cash raised is split equally between the two entrants", () => {
-  // Picks = 3. A, B and C are bought at 1/3 each. A and B fall to 50 and are sold at week 7, raising 33,333 in total.
-  // D and E are the two free candidates, so each takes 16,667. C is not touched.
+  // Picks = 3. A, B and C are bought at 1/3 each: 333 shares of 100 each, with 100 left in LiquidBees (1 unit).
+  // A and B fall to 50 and are sold at week 7 for 16,650 each. With the LiquidBees unit, 33,400 is raised.
+  // D and E are the two free candidates, so each takes 16,700 (167 shares). C is not touched.
   const drop = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
   const gone: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null];
   const panel = panelWith(
@@ -308,9 +329,12 @@ test("with two exits and two candidates, the cash raised is split equally betwee
   const res = runBacktest(panel, params(false, 3));
   const d = res.holdings.find((h) => h.symbol === "DDD")!;
   const e = res.holdings.find((h) => h.symbol === "EEE")!;
-  assert.ok(Math.abs(d.value - 100000 / 3 / 2) < 1, `DDD ${d.value}`);
-  assert.ok(Math.abs(e.value - 100000 / 3 / 2) < 1, `EEE ${e.value}`);
-  assert.ok(Math.abs(res.endValue - (100000 / 3 + 100000 / 3 / 2 * 2)) < 1, `end ${res.endValue}`);
+  assert.equal(d.shares, 167);
+  assert.equal(e.shares, 167);
+  assert.ok(Math.abs(d.value - 16700) < 1e-6, `DDD ${d.value}`);
+  assert.ok(Math.abs(e.value - 16700) < 1e-6, `EEE ${e.value}`);
+  // C 33,300 + D 16,700 + E 16,700 = 66,700. The 1,00,000 less the 33,300 loss on A and B.
+  assert.ok(Math.abs(res.endValue - 66700) < 1e-6, `end ${res.endValue}`);
 });
 
 test("a date range that is too short is rejected", () => {
@@ -332,7 +356,7 @@ test("max drawdown is measured from the peak", () => {
 
 test("the position log: entry and exit prices, days held, units, rupee P&L, return % and reasons", () => {
   // Same as the next-open test: bought at the open of 3 Feb (120, week 4), sold at the open of 24 Feb (40, week 7).
-  // No costs. Invested 1,00,000 buys 833.33 units; they sell for 33,333.33, a loss of 66,666.67 (-66.67%).
+  // No costs. 1,00,000 buys 833 whole shares at 120 (99,960 invested); they sell for 33,320, a loss of 66,640 (-66.67%).
   const close = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
   const open = [100, 100, 100, 100, 120, 120, 120, 40, 40, 40, 40, 40];
   const panel = panelWith(
@@ -350,12 +374,12 @@ test("the position log: entry and exit prices, days held, units, rupee P&L, retu
   assert.equal(p.exitWeek, W[7]);
   assert.equal(p.exitPrice, 40);
   assert.equal(p.daysHeld, 21);
-  assert.ok(Math.abs(p.units - 100000 / 120) < 1e-6, `units ${p.units}`);
-  assert.ok(Math.abs(p.invested - 100000) < 1e-6, `invested ${p.invested}`);
-  assert.ok(Math.abs(p.proceeds - (100000 / 120) * 40) < 1e-6, `proceeds ${p.proceeds}`);
-  assert.ok(Math.abs(p.pnl - ((100000 / 120) * 40 - 100000)) < 1e-6, `pnl ${p.pnl}`);
+  assert.equal(p.units, 833);
+  assert.ok(Math.abs(p.invested - 99960) < 1e-6, `invested ${p.invested}`);
+  assert.ok(Math.abs(p.proceeds - 33320) < 1e-6, `proceeds ${p.proceeds}`);
+  assert.ok(Math.abs(p.pnl - -66640) < 1e-6, `pnl ${p.pnl}`);
   assert.ok(Math.abs(p.returnPct - (p.pnl / p.invested)) < 1e-12);
-  assert.ok(Math.abs(p.returnPct - -2 / 3) < 1e-6, `return ${p.returnPct}`);
+  assert.ok(Math.abs(p.returnPct - -66640 / 99960) < 1e-9, `return ${p.returnPct}`);
   assert.equal(p.entryReason, "Fills an empty slot");
   assert.equal(p.exitReason, "Closed below 10W EMA");
 });
@@ -415,6 +439,120 @@ test("the position log names the replacement and the EMA exit, and marks open po
   assert.equal(res.positions.length, 3);
   const cHold = res.holdings.find((h) => h.symbol === "CCC")!;
   assert.ok(Math.abs(cPos.proceeds - cHold.value) < 1e-6, `CCC proceeds ${cPos.proceeds} vs holding ${cHold.value}`);
+});
+
+/** A panel with every entry field given directly, for tests of the threshold and ranking rules. */
+function rawPanel(
+  stocks: Record<string, { close: number[]; sortino: number | null[]; rsi: number | null[]; ratio: number | null[]; reversal: number[] }>,
+  lb: number[],
+  n: number,
+): Panel {
+  const full: Panel["stocks"] = {};
+  for (const [sym, s] of Object.entries(stocks)) full[sym] = { ...s, open: s.close };
+  return { index: "test", generatedAt: "", weeks: weeks(n), stocks: full, liquidbees: lb, liquidbeesOpen: lb, benchmarks: { "Nifty 50": lb.slice() } };
+}
+
+test("RSI(14): all rises give 100, all falls give 0, equal gains and losses give 50", () => {
+  const up = Array.from({ length: 20 }, (_, i) => 100 + i);
+  assert.equal(rsiSeries(up)[14], 100);
+  assert.equal(rsiSeries(up.slice().reverse())[14], 0);
+  // Seven +1 and seven -1 changes: average gain 0.5, average loss 0.5, RSI 50 at the 14th change.
+  const zigzag = [100];
+  for (let k = 0; k < 14; k++) zigzag.push(zigzag[k] + (k % 2 === 0 ? 1 : -1));
+  assert.equal(rsiSeries(zigzag)[14], 50);
+  // Before 14 changes there is no RSI.
+  assert.equal(rsiSeries(up)[13], null);
+});
+
+test("close over the 52-week low: the lowest of the previous 52 weekly lows, not counting this week", () => {
+  const closes = Array(60).fill(15);
+  const lows = Array(60).fill(10);
+  lows[55] = 8; // inside the window for weeks 56-59 only
+  const r = low52Ratio(closes, lows);
+  assert.equal(r[51], null); // only 51 prior weeks
+  assert.ok(Math.abs(r[52]! - 1.5) < 1e-12); // previous 52 lows are all 10
+  assert.ok(Math.abs(r[56]! - 15 / 8) < 1e-12); // week 55's low of 8 is now in the window
+  assert.ok(Math.abs(r[59]! - 15 / 8) < 1e-12);
+});
+
+test("reversal candle: low in the band (-5% to +2% of the 10W EMA), close above the EMA, close in the top 25% of the range", () => {
+  // EMA 100. Band: low from 95 to 102.
+  assert.equal(reversalFlag(true, 109, 110, 99, 100), 1); // low 99 in band; (109-99)/(110-99)=0.91
+  assert.equal(reversalFlag(true, 109, 110, 103, 100), 0); // low 3% above the EMA
+  assert.equal(reversalFlag(true, 109, 110, 94, 100), 0); // low 6% below the EMA
+  assert.equal(reversalFlag(true, 105, 110, 99, 100), 0); // close range (105-99)/(110-99)=0.55
+  assert.equal(reversalFlag(true, 99, 110, 98, 100), 0); // close below the EMA
+  assert.equal(reversalFlag(false, 109, 110, 99, 100), 0); // not on the monthly shortlist
+  assert.equal(reversalFlag(true, 109, 110, 99, null), null); // no EMA yet
+});
+
+test("the Sortino filter is strict: a Sortino equal to the threshold does not qualify", () => {
+  const panel = rawPanel(
+    {
+      AAA: { close: flat, sortino: Array(N).fill(2), rsi: Array(N).fill(60), ratio: Array(N).fill(1.5), reversal: Array(N).fill(1) },
+      BBB: { close: flat, sortino: Array(N).fill(2.01), rsi: Array(N).fill(60), ratio: Array(N).fill(1.2), reversal: Array(N).fill(1) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
+  assert.deepEqual(res.positions.map((p) => p.symbol), ["BBB"]);
+});
+
+test("the RSI filter is strict: a stock with RSI at or below the threshold is not bought", () => {
+  const panel = rawPanel(
+    {
+      AAA: { close: flat, sortino: Array(N).fill(3), rsi: Array(N).fill(50), ratio: Array(N).fill(1.5), reversal: Array(N).fill(1) },
+      BBB: { close: flat, sortino: Array(N).fill(3), rsi: Array(N).fill(50.5), ratio: Array(N).fill(1.2), reversal: Array(N).fill(1) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
+  assert.deepEqual(res.positions.map((p) => p.symbol), ["BBB"]);
+});
+
+test("candidates are ranked by close over the 52-week low, not by Sortino", () => {
+  // AAA has the higher Sortino but the lower ratio, so BBB is bought first.
+  const panel = rawPanel(
+    {
+      AAA: { close: flat, sortino: Array(N).fill(9), rsi: Array(N).fill(60), ratio: Array(N).fill(1.2), reversal: Array(N).fill(1) },
+      BBB: { close: flat, sortino: Array(N).fill(3), rsi: Array(N).fill(60), ratio: Array(N).fill(1.8), reversal: Array(N).fill(1) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
+  assert.deepEqual(res.positions.map((p) => p.symbol), ["BBB"]);
+  assert.equal(res.nextAction.kind, "hold");
+});
+
+test("a Sortino at or below the threshold at a month-end is an exit, even when the stock is above its EMA", () => {
+  // AAA is bought at the first month-end (sortino 3). Its Sortino drops to 1 at the 24 Feb month-end (week 7),
+  // below the threshold of 2, so it is sold at week 8 and nothing replaces it.
+  const panel = rawPanel(
+    {
+      AAA: {
+        close: flat,
+        sortino: [3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1],
+        rsi: Array(N).fill(60),
+        ratio: Array(N).fill(1.5),
+        reversal: Array(N).fill(1),
+      },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
+  const aaa = res.positions.find((p) => p.symbol === "AAA")!;
+  assert.equal(aaa.exitWeek, W[8]);
+  assert.match(aaa.exitReason, /Sortino not above 2 at month-end/);
+});
+
+test("a panel built before the entry rules changed is rejected with a clear message", () => {
+  const old = panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N) as unknown as Panel;
+  for (const s of Object.values(old.stocks)) delete (s as Record<string, unknown>).reversal;
+  assert.throws(() => runBacktest(old, { ...params(false), minSortino: 2, minRsi: 50 }), /built before the entry rules changed/);
 });
 
 console.log(`\n${passed} backtest tests passed`);

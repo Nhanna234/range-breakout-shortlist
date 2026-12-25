@@ -30,10 +30,21 @@ export interface Panel {
   weeks: string[];
   /**
    * close: weekly close. open: opening price of the week's first trading day (split-adjusted).
-   * score = Sortino when the stock is eligible that week (on monthly list and above 10W EMA), else null.
-   * If open is missing (panels built before opens were stored), trades fall back to the weekly close.
+   * sortino: 52-week Sortino. rsi: Wilder RSI(14). ratio: close / lowest weekly low of the previous 52 weeks.
+   * reversal: 1 if the week is a reversal candle at the 10W EMA on the monthly shortlist (see lib/signals.ts).
+   * If open is missing, trades fall back to the weekly close.
    */
-  stocks: Record<string, { close: (number | null)[]; score: (number | null)[]; open?: (number | null)[] }>;
+  stocks: Record<
+    string,
+    {
+      close: (number | null)[];
+      open?: (number | null)[];
+      sortino: (number | null)[];
+      rsi: (number | null)[];
+      ratio: (number | null)[];
+      reversal: (number | null)[];
+    }
+  >;
   liquidbees: (number | null)[];
   liquidbeesOpen?: (number | null)[];
   benchmarks: Record<string, (number | null)[]>;
@@ -45,6 +56,10 @@ export interface BacktestParams {
   capital: number;
   picks: number;
   costs: boolean;
+  /** A stock needs a 52-week Sortino strictly above this to be bought or kept at a month-end. */
+  minSortino: number;
+  /** A stock needs a weekly RSI(14) strictly above this to be bought. */
+  minRsi: number;
 }
 
 export interface Metrics {
@@ -103,7 +118,15 @@ export interface Holding {
   price: number;
   value: number;
   weight: number;
-  score: number | null;
+  sortino: number | null;
+}
+
+/** A stock that passes every entry rule at a week's close, ranked for buying. */
+export interface Candidate {
+  symbol: string;
+  sortino: number;
+  rsi: number;
+  ratio: number;
 }
 
 /**
@@ -130,8 +153,8 @@ export interface BacktestResult {
   endValue: number;
   /** The next trade the rules call for: decided at the close of the end date, executed at the next open. */
   nextAction: Action;
-  /** Stocks the next trade would buy, with their Sortino at the end date and their role. */
-  nextPicks: { symbol: string; score: number; role: "replacement" | "fill" }[];
+  /** Stocks the next trade would buy, with their indicators at the end date and their role. */
+  nextPicks: (Candidate & { role: "replacement" | "fill" })[];
 }
 
 interface Portfolio {
@@ -182,21 +205,32 @@ export function isMonthEnd(weeks: string[], i: number): boolean {
   return next !== weeks[i].slice(0, 7);
 }
 
-/** Stocks eligible at week i (score and close present), best Sortino first. */
-function rankEligible(panel: Panel, i: number): { symbol: string; score: number }[] {
-  const cands: { symbol: string; score: number }[] = [];
+/**
+ * Stocks that pass every entry rule at week i's close, best first. The ranking is close over the 52-week low
+ * (higher is better). Rules: a reversal candle at the 10W EMA (see lib/signals.ts), a 52-week Sortino strictly
+ * above `minSortino`, and a weekly RSI(14) strictly above `minRsi`.
+ */
+export function candidatesAt(panel: Panel, i: number, f: { minSortino: number; minRsi: number }): Candidate[] {
+  const out: Candidate[] = [];
   for (const [symbol, s] of Object.entries(panel.stocks)) {
-    const score = s.score[i];
-    if (score != null && s.close[i] != null) cands.push({ symbol, score });
+    if (s.reversal[i] !== 1) continue;
+    const sortino = s.sortino[i];
+    const rsi = s.rsi[i];
+    const ratio = s.ratio[i];
+    if (sortino == null || sortino <= f.minSortino) continue;
+    if (rsi == null || rsi <= f.minRsi) continue;
+    if (ratio == null) continue;
+    out.push({ symbol, sortino, rsi, ratio });
   }
-  cands.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
-  return cands;
+  out.sort((a, b) => b.ratio - a.ratio || a.symbol.localeCompare(b.symbol));
+  return out;
 }
 
 /**
  * The action decided at the close of week i, given the holdings the portfolio has at that close.
- * Exits: a held stock closing below its 10W EMA (any week), or at a month-end a held stock ranked outside the
- * top `picks` by Sortino (or with no rank). Candidates: the best-ranked eligible stocks not held.
+ * Exits: a held stock closing below its 10W EMA (any week), or at a month-end a held stock whose 52-week Sortino
+ * is not above `minSortino` (or is missing). Candidates: the best-ranked entry candidates not already held.
+ * A month-end also fills empty slots up to `picks`. Other weeks buy only as replacements for exits.
  */
 export function planAt(
   panel: Panel,
@@ -205,10 +239,9 @@ export function planAt(
   i: number,
   picks: number,
   monthEnd: boolean,
+  f: { minSortino: number; minRsi: number },
 ): Action {
-  const ranked = rankEligible(panel, i);
-  const rank = new Map<string, number>();
-  ranked.forEach((c, k) => rank.set(c.symbol, k));
+  const ranked = candidatesAt(panel, i, f);
   const held = Object.keys(port.shares)
     .filter((s) => s !== PARK && port.shares[s] > 0)
     .sort();
@@ -219,12 +252,13 @@ export function planAt(
     const close = panel.stocks[sym]?.close[i];
     const e = emas[sym]?.[i];
     const belowEma = close != null && e != null && close < e;
-    const outOfTop = monthEnd && (rank.get(sym) ?? Infinity) >= picks;
-    if (!belowEma && !outOfTop) continue;
+    const sortino = panel.stocks[sym]?.sortino[i];
+    const weakSortino = monthEnd && (sortino == null || sortino <= f.minSortino);
+    if (!belowEma && !weakSortino) continue;
     exits.push(sym);
     const emaText = "Closed below 10W EMA";
-    const rankText = `Outside top ${picks} by Sortino at month-end`;
-    exitReasons[sym] = belowEma && outOfTop ? `${emaText}; ${rankText}` : belowEma ? emaText : rankText;
+    const sortinoText = `Sortino not above ${f.minSortino} at month-end`;
+    exitReasons[sym] = belowEma && weakSortino ? `${emaText}; ${sortinoText}` : belowEma ? emaText : sortinoText;
   }
 
   // Month-ends also refill empty slots. Mid-month, a slot only reopens through an exit.
@@ -282,23 +316,32 @@ function buyOne(
 ): void {
   const p = tradePrice(panel, sym, i);
   if (p == null || budget <= 1) return;
-  const ratio = costsOn ? 1 + buyCost(1) : 1; // costs are linear in value
-  const v = budget / ratio;
+  const shares = wholeSharesFor(budget, p, costsOn);
+  if (shares < 1) return;
+  const v = shares * p;
   const cost = costsOn ? buyCost(v) : 0;
-  const shares = v / p;
   port.shares[sym] = (port.shares[sym] ?? 0) + shares;
   port.cash -= v + cost;
   trades.push({ week, symbol: sym, side: "BUY", price: p, shares, value: v, cost, reason });
+}
+
+/**
+ * Whole units that `budget` pays for at `price`, costs included, rounded down. Costs are linear in value, so the
+ * cost of a buy is a fixed multiple of its value. Whatever the rounding leaves stays in cash.
+ */
+function wholeSharesFor(budget: number, price: number, costsOn: boolean): number {
+  const ratio = costsOn ? 1 + buyCost(1) : 1;
+  return Math.floor(budget / (price * ratio) + 1e-9);
 }
 
 /** Any cash left over goes into LiquidBees (at its opening price). */
 function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, trades: Trade[], reason: string): void {
   const parkPrice = tradePrice(panel, PARK, i);
   if (parkPrice != null && port.cash > 1) {
-    const ratio = costsOn ? 1 + buyCost(1) : 1;
-    const v = port.cash / ratio;
+    const shares = wholeSharesFor(port.cash, parkPrice, costsOn);
+    if (shares < 1) return;
+    const v = shares * parkPrice;
     const cost = costsOn ? buyCost(v) : 0;
-    const shares = v / parkPrice;
     port.shares[PARK] = (port.shares[PARK] ?? 0) + shares;
     port.cash -= v + cost;
     trades.push({ week, symbol: PARK, side: "BUY", price: parkPrice, shares, value: v, cost, reason });
@@ -477,10 +520,14 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   if (i0 < 0 || iN < 0 || iN - i0 < 3) throw new Error("Choose a longer date range (at least four weeks).");
   if (params.picks < 1 || params.picks > 50) throw new Error("Number of stocks must be between 1 and 50.");
   if (params.capital <= 0) throw new Error("Capital must be positive.");
+  if (Object.values(panel.stocks).some((s) => !("reversal" in s))) {
+    throw new Error("The backtest data was built before the entry rules changed. Run the Backtest data workflow.");
+  }
   if (tradePrice(panel, PARK, i0) == null) {
     throw new Error(`No LiquidBees price on ${weeks[i0]}. Pick a later start date.`);
   }
 
+  const filters = { minSortino: params.minSortino, minRsi: params.minRsi };
   const emas = computeEmas(panel);
   const port: Portfolio = { cash: params.capital, shares: {}, lastPrice: {} };
   const trades: Trade[] = [];
@@ -489,12 +536,12 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   // Week i0: the capital goes into LiquidBees at the opening price, until the first month-end fill.
   parkCash(panel, port, i0, weeks[i0], params.costs, trades, "Starting capital parked in LiquidBees");
   equity.push(markValue(panel, port, i0));
-  let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0));
+  let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0), filters);
 
   for (let i = i0 + 1; i <= iN; i++) {
     trades.push(...execute(panel, port, pending, i, weeks[i], params.costs));
     equity.push(markValue(panel, port, i));
-    if (i < iN) pending = planAt(panel, port, emas, i, params.picks, isMonthEnd(weeks, i));
+    if (i < iN) pending = planAt(panel, port, emas, i, params.picks, isMonthEnd(weeks, i), filters);
   }
 
   const endValue = equity[equity.length - 1];
@@ -509,12 +556,12 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
       price,
       value,
       weight: endValue > 0 ? value / endValue : 0,
-      score: sym === PARK ? null : panel.stocks[sym]?.score[iN] ?? null,
+      sortino: sym === PARK ? null : panel.stocks[sym]?.sortino[iN] ?? null,
     });
   }
   holdings.sort((a, b) => b.value - a.value);
 
-  const nextAction = planAt(panel, port, emas, iN, params.picks, isMonthEnd(weeks, iN));
+  const nextAction = planAt(panel, port, emas, iN, params.picks, isMonthEnd(weeks, iN), filters);
   const nextBuys: { symbol: string; role: "replacement" | "fill" }[] =
     nextAction.kind === "hold"
       ? []
@@ -544,7 +591,9 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
     nextAction,
     nextPicks: nextBuys.map(({ symbol, role }) => ({
       symbol,
-      score: panel.stocks[symbol]?.score[iN] ?? 0,
+      sortino: panel.stocks[symbol]?.sortino[iN] ?? 0,
+      rsi: panel.stocks[symbol]?.rsi[iN] ?? 0,
+      ratio: panel.stocks[symbol]?.ratio[iN] ?? 0,
       role,
     })),
   };

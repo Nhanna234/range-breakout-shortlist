@@ -97,11 +97,14 @@ Every column in both tables can be sorted by clicking its heading. Empty values 
 
 ## Backtest tab
 
-Sortino-ranked backtest of the monthly shortlist with a weekly 10W EMA exit and a monthly rank check. Weights are never rebalanced:
+Backtest of the monthly shortlist with a weekly reversal entry, a 10W EMA exit, and a month-end Sortino check. Weights are never rebalanced:
 
-- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). The portfolio holds up to 10 stocks; position sizes come from the cash distribution rule below, not a fixed 10%.
-- Weekly exit: a held stock whose weekly close is below its 10W EMA is sold. The highest-ranked eligible stock not already held replaces it.
-- Month-end check: at the last weekly close of each calendar month, a held stock outside the top 10 by Sortino (or with no Sortino that week) is sold and replaced the same way. Empty slots are then filled from the top unheld stocks.
+- Entry signal (weekly, at the close): the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week), its close is above its 10-week EMA, its weekly low is between 5% below and 2% above the 10-week EMA, and its close is in the top 25% of the week's range (more than 0.75 of the way from low to high). This is a reversal candle at the EMA.
+- Filters: a reversal candle is bought only if the 52-week Sortino (6.5% risk-free) is strictly above the minimum Sortino (default 2, set in Settings) and the weekly RSI(14) is strictly above the minimum RSI (default 50, set in Settings). Sortino is a filter, not a rank.
+- Ranking: the candidates that pass every filter are sorted by close divided by the lowest weekly low of the previous 52 weeks (the current week is excluded), highest first. The top N (default 10) are the stocks the portfolio can hold.
+- Weekly exit: a held stock whose weekly close is below its 10-week EMA is sold. The top-ranked candidate not already held replaces it.
+- Month-end check: at the last weekly close of each calendar month, a held stock whose 52-week Sortino is not above the minimum (or is missing) is sold. Empty slots are then filled from the top-ranked candidates not held.
+- Shares: every buy rounds down to whole shares. The rupees left over stay in cash, and the next parking step puts them into LiquidBees.
 - Cash distribution: all cash raised in a step (sale proceeds, plus any cash already in LiquidBees) is split equally among the new entrants. There is no per-stock cap, so one candidate can take all the cash. With no candidate, the cash stays in LiquidBees.
 - Holdings are not resized, so a winner keeps its larger weight until it is sold.
 - Timing: the signal is taken at the weekly close of week t. The trade is made at the opening price of week t+1, the first trading day after the signal. Opens are split-adjusted in the same way as closes. Panels built before opens were stored fall back to the weekly close.

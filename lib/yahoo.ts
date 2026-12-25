@@ -33,6 +33,9 @@ interface RawBar {
   close: number;
   /** Opening price of the bar, adjusted for splits and bonuses the same way as the close. */
   open?: number;
+  /** High and low of the bar, adjusted the same way as the close. */
+  high?: number;
+  low?: number;
 }
 
 /**
@@ -70,17 +73,18 @@ async function fetchChart(
   const ts: number[] = result.timestamp;
   const quote = result.indicators?.quote?.[0]?.close ?? [];
   const rawOpen = result.indicators?.quote?.[0]?.open ?? [];
+  const rawHigh = result.indicators?.quote?.[0]?.high ?? [];
+  const rawLow = result.indicators?.quote?.[0]?.low ?? [];
   const adj = result.indicators?.adjclose?.[0]?.adjclose ?? quote;
 
   const bars: RawBar[] = [];
   for (let i = 0; i < ts.length; i++) {
     const c = adj[i] ?? quote[i];
     if (c == null || !Number.isFinite(c)) continue;
-    // Yahoo's open is not split-adjusted; scale it by the same factor as the adjusted close.
+    // Yahoo's open, high and low are not split-adjusted; scale them by the same factor as the adjusted close.
     const factor = quote[i] ? c / quote[i] : NaN;
-    const o = rawOpen[i];
-    const open = o != null && Number.isFinite(factor) ? o * factor : undefined;
-    bars.push({ ts: ts[i], close: c, open });
+    const scaled = (v: number | null | undefined) => (v != null && Number.isFinite(factor) ? v * factor : undefined);
+    bars.push({ ts: ts[i], close: c, open: scaled(rawOpen[i]), high: scaled(rawHigh[i]), low: scaled(rawLow[i]) });
   }
   return bars;
 }
@@ -162,7 +166,10 @@ export async function fetchWeeklyFull(ySym: string, opts: { revalidateSeconds?: 
   const medianGap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 7;
   if (medianGap > 8) throw new Error(`${ySym}: weekly history is sparse (median gap ${medianGap} days)`);
   // A week's bar opens on its first trading day, so its open is the next working day's open after the prior week's close.
-  return weeks.map((week) => ({ week, close: byWeek.get(week)!.close, open: byWeek.get(week)!.open ?? null }));
+  return weeks.map((week) => {
+    const b = byWeek.get(week)!;
+    return { week, close: b.close, open: b.open ?? null, high: b.high ?? null, low: b.low ?? null };
+  });
 }
 
 /** Weekly history for any Yahoo symbol (e.g. "^NSEI", "^CRSLDX", "LIQUIDBEES.NS"). */
