@@ -35,20 +35,46 @@ const SOURCES: Record<string, string[]> = {
   "Nifty 1000": ["ind_nifty1000list.csv", "ind_nifty1000_list.csv"],
 };
 
+// Splits one CSV line into fields, respecting double-quoted fields (which may contain commas).
+export function splitCsvLine(line: string): string[] {
+  const fields: string[] = [];
+  let cur = "";
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else cur += ch;
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === ",") {
+      fields.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur.trim());
+  return fields;
+}
+
+// NSE trading symbols: letters, digits, '&' and '-'. Anything else (e.g. a sector name) is rejected.
+const SYMBOL_RE = /^[A-Z0-9][A-Z0-9&-]*$/;
+
 // Parses an NSE constituent CSV and returns its unique Symbol values.
 // Handles a UTF-8 byte-order mark, CRLF line endings, and quoted fields.
 export function parseSymbols(csv: string): string[] {
   const text = csv.replace(/^\uFEFF/, "");
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
   if (lines.length === 0) throw new Error("empty file");
-  const splitLine = (line: string) => line.split(",").map((f) => f.trim().replace(/^"|"$/g, ""));
-  const header = splitLine(lines[0]).map((h) => h.toLowerCase());
+  const header = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
   const col = header.indexOf("symbol");
   if (col < 0) throw new Error(`no Symbol column (headers: ${header.join(" | ")})`);
   const out = new Set<string>();
   for (const line of lines.slice(1)) {
-    const sym = splitLine(line)[col]?.toUpperCase();
-    if (sym) out.add(sym);
+    const sym = splitCsvLine(line)[col]?.toUpperCase();
+    if (sym && SYMBOL_RE.test(sym)) out.add(sym);
   }
   return [...out];
 }
