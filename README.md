@@ -99,7 +99,7 @@ Every column in both tables can be sorted by clicking its heading. Empty values 
 
 Sortino-ranked backtest of the monthly shortlist with a weekly 10W EMA exit and a monthly rank check. Weights are never rebalanced:
 
-- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). The portfolio holds up to 10 stocks, 10% each at entry.
+- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). The portfolio holds up to 10 stocks; position sizes come from the cash distribution rule below, not a fixed 10%.
 - Weekly exit: a held stock whose weekly close is below its 10W EMA is sold. The highest-ranked eligible stock not already held replaces it.
 - Month-end check: at the last weekly close of each calendar month, a held stock outside the top 10 by Sortino (or with no Sortino that week) is sold and replaced the same way. Empty slots are then filled from the top unheld stocks.
 - Cash distribution: all cash raised in a step (sale proceeds, plus any cash already in LiquidBees) is split equally among the new entrants. There is no per-stock cap, so one candidate can take all the cash. With no candidate, the cash stays in LiquidBees.
@@ -107,6 +107,7 @@ Sortino-ranked backtest of the monthly shortlist with a weekly 10W EMA exit and 
 - Timing: the signal is taken at the weekly close of week t. The trade is made at the opening price of week t+1, the first trading day after the signal. Opens are split-adjusted in the same way as closes. Panels built before opens were stored fall back to the weekly close.
 - Costs (on by default), from `lib/costs.ts`: STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those, Rs 15.34 DP per stock sold. Zero brokerage on delivery. Check the rates against Zerodha's charges page.
 - Benchmarks: Nifty 50 (`^NSEI`) and Nifty 500 (`^CRSLDX`) price indices, bought and held from the start date.
+- Position log: one row per round trip, with entry week and price, units, invested cash (including buy costs), exit week and price, days held (calendar days between the Monday of the entry and exit weeks), proceeds net of sell costs, P&L in rupees, return %, and the entry and exit reasons. A position still held at the end date is marked at its end-date close, less the sell costs it would incur, and shown as "Open at end". The Trades sub-tab lists every individual buy and sell with its price, units and reason.
 
 The simulation runs in the browser from a weekly panel per index (`data/backtests/*.json`), so start/end date, capital, stock count and costs can change without rebuilding. Build the panels with `npm run build-backtest` (about 18 requests per stock: 5-year windows for weekly and monthly history, so slow) or the "Backtest data" workflow, which runs weekly and on demand. The 10W EMA for the exit rule is computed in the browser from each stock's weekly closes, so a rule change like this one does not need a rebuild.
 

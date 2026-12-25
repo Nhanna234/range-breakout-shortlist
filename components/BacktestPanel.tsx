@@ -3,14 +3,21 @@
 import { useEffect, useState } from "react";
 import { INDEX_NAMES } from "@/lib/universes";
 import SortableTable, { type Column } from "@/components/SortableTable";
-import { runBacktest, PARK, type BacktestResult, type Metrics, type Panel, type Trade, type Holding } from "@/lib/backtest";
+import { runBacktest, PARK, type BacktestResult, type Metrics, type Panel, type Trade, type Holding, type Position } from "@/lib/backtest";
 import { RISK_FREE_ANNUAL } from "@/lib/weekly";
 
-type SubTab = "settings" | "rules" | "results" | "holdings" | "trades";
+type SubTab = "settings" | "rules" | "results" | "holdings" | "positions" | "trades";
 
 const inr = (v: number) => v.toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const pct = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(d)}%`);
 const num = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
+/** Signed rupee and percent values, coloured green for gains and red for losses. */
+const signedInr = (v: number) => (
+  <span className={v > 0 ? "text-green-700" : v < 0 ? "text-red-600" : ""}>{`${v > 0 ? "+" : ""}${inr(v)}`}</span>
+);
+const signedPct = (v: number) => (
+  <span className={v > 0 ? "text-green-700" : v < 0 ? "text-red-600" : ""}>{`${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%`}</span>
+);
 
 const HOLDING_COLUMNS: Column<Holding>[] = [
   { key: "symbol", label: "Symbol", value: (h) => h.symbol, render: (h) => <span className="font-medium">{h.symbol === PARK ? "LiquidBees (parked)" : h.symbol}</span> },
@@ -23,10 +30,31 @@ const HOLDING_COLUMNS: Column<Holding>[] = [
 
 const TRADE_COLUMNS: Column<Trade>[] = [
   { key: "week", label: "Week (Mon)", value: (t) => t.week },
-  { key: "symbol", label: "Symbol", value: (t) => t.symbol, render: (t) => <span className="font-medium">{t.symbol}</span> },
+  { key: "symbol", label: "Symbol", value: (t) => t.symbol, render: (t) => <span className="font-medium">{t.symbol === PARK ? "LiquidBees" : t.symbol}</span> },
   { key: "side", label: "Side", value: (t) => t.side },
+  { key: "price", label: "Price (₹)", align: "right", value: (t) => t.price, render: (t) => num(t.price) },
+  { key: "shares", label: "Units", align: "right", value: (t) => t.shares, render: (t) => t.shares.toFixed(2) },
   { key: "value", label: "Value (₹)", align: "right", value: (t) => t.value, render: (t) => inr(t.value) },
   { key: "cost", label: "Cost (₹)", align: "right", value: (t) => t.cost, render: (t) => inr(t.cost) },
+  { key: "reason", label: "Reason", value: (t) => t.reason },
+];
+
+/** One row per round trip, in the order a reader follows it: what, when bought, held, sold, result, why. */
+const POSITION_COLUMNS: Column<Position>[] = [
+  { key: "symbol", label: "Symbol", value: (p) => p.symbol, render: (p) => <span className="font-medium">{p.symbol}</span> },
+  { key: "status", label: "Status", value: (p) => p.status, render: (p) => (p.status === "closed" ? "Closed" : "Open at end") },
+  { key: "entryWeek", label: "Entry week (Mon)", value: (p) => p.entryWeek },
+  { key: "entryPrice", label: "Entry price (₹)", align: "right", value: (p) => p.entryPrice, render: (p) => num(p.entryPrice) },
+  { key: "units", label: "Units", align: "right", value: (p) => p.units, render: (p) => p.units.toFixed(2) },
+  { key: "invested", label: "Invested (₹)", align: "right", value: (p) => p.invested, render: (p) => inr(p.invested) },
+  { key: "exitWeek", label: "Exit week (Mon)", value: (p) => p.exitWeek },
+  { key: "exitPrice", label: "Exit price (₹)", align: "right", value: (p) => p.exitPrice, render: (p) => num(p.exitPrice) },
+  { key: "daysHeld", label: "Days held", align: "right", value: (p) => p.daysHeld },
+  { key: "proceeds", label: "Proceeds (₹)", align: "right", value: (p) => p.proceeds, render: (p) => inr(p.proceeds) },
+  { key: "pnl", label: "P&L (₹)", align: "right", value: (p) => p.pnl, render: (p) => signedInr(p.pnl) },
+  { key: "returnPct", label: "Return (%)", align: "right", value: (p) => p.returnPct, render: (p) => signedPct(p.returnPct) },
+  { key: "entryReason", label: "Entry reason", value: (p) => p.entryReason },
+  { key: "exitReason", label: "Exit reason", value: (p) => p.exitReason },
 ];
 
 const PICK_COLUMNS: Column<{ symbol: string; score: number; role: "replacement" | "fill" }>[] = [
@@ -198,6 +226,7 @@ export default function BacktestPanel() {
         {tabBtn("rules", "Rules")}
         {tabBtn("results", "Results")}
         {tabBtn("holdings", "Present holdings")}
+        {tabBtn("positions", "Position log")}
         {tabBtn("trades", "Trades")}
       </div>
 
@@ -321,6 +350,33 @@ export default function BacktestPanel() {
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {sub === "positions" && (
+        <div className="mt-4 space-y-3">
+          {!r && <p className="text-sm text-gray-600">No results yet. Click Run backtest in Settings.</p>}
+          {r && (() => {
+            const closed = r.positions.filter((p) => p.status === "closed");
+            const open = r.positions.filter((p) => p.status === "open");
+            const winners = closed.filter((p) => p.pnl > 0).length;
+            const realised = closed.reduce((s, p) => s + p.pnl, 0);
+            const avgDays = closed.length > 0 ? closed.reduce((s, p) => s + p.daysHeld, 0) / closed.length : null;
+            return (
+              <>
+                <p className="text-sm text-gray-700">
+                  {closed.length} closed round trips ({winners} profitable, {closed.length - winners} loss-making) · realised P&amp;L{" "}
+                  {signedInr(realised)} · average holding {avgDays == null ? "—" : `${avgDays.toFixed(0)} days`} · {open.length} still held at the end date (P&amp;L marked at the end-date close, less the sell costs).
+                </p>
+                <p className="text-xs text-gray-500">
+                  Prices are the opening price of the trade week (split-adjusted). Days held counts calendar days from the Monday of the entry week to the Monday of the exit week, so it is approximate to the week. Invested and proceeds include the Zerodha-style costs.
+                </p>
+                {r.positions.length === 0
+                  ? <p className="text-sm text-gray-600">No round trips in this period.</p>
+                  : <SortableTable rows={r.positions} columns={POSITION_COLUMNS} rowKey={(p) => `${p.symbol}|${p.entryWeek}`} defaultSort={{ key: "entryWeek", dir: "asc" }} />}
+              </>
+            );
+          })()}
         </div>
       )}
 

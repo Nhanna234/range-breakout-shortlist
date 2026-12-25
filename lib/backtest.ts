@@ -59,11 +59,42 @@ export interface Metrics {
 }
 
 export interface Trade {
+  /** Monday of the week the trade was executed (at that week's opening price). */
   week: string;
   symbol: string;
   side: "BUY" | "SELL";
+  /** Execution price per unit (the opening price). */
+  price: number;
+  /** Units bought or sold. */
+  shares: number;
+  /** Value of the units at `price`, before costs. */
   value: number;
   cost: number;
+  /** Why the trade happened, e.g. "Replaces ABC" or "Closed below 10W EMA". */
+  reason: string;
+}
+
+/** One round trip: a stock bought and later sold (or still held at the end date, marked at its close). */
+export interface Position {
+  symbol: string;
+  status: "closed" | "open";
+  entryWeek: string;
+  entryPrice: number;
+  units: number;
+  /** Cash paid for the units, including the buy costs. */
+  invested: number;
+  entryReason: string;
+  exitWeek: string;
+  exitPrice: number;
+  exitReason: string;
+  /** Calendar days from the Monday of the entry week to the Monday of the exit week. */
+  daysHeld: number;
+  /** Cash received, net of sell costs. For an open position, the sell costs it would incur are deducted as well. */
+  proceeds: number;
+  /** proceeds - invested, in rupees, after all costs. */
+  pnl: number;
+  /** pnl / invested. */
+  returnPct: number;
 }
 
 export interface Holding {
@@ -81,7 +112,7 @@ export interface Holding {
  * cash raised equally.
  */
 export type Action =
-  | { kind: "trade"; exits: string[]; replacements: string[]; fills: string[] }
+  | { kind: "trade"; exits: string[]; exitReasons: Record<string, string>; replacements: string[]; fills: string[] }
   | { kind: "hold" };
 
 export interface BacktestResult {
@@ -90,6 +121,8 @@ export interface BacktestResult {
   benchmarks: Record<string, number[]>;
   metrics: { strategy: Metrics; benchmarks: Record<string, Metrics> };
   trades: Trade[];
+  /** Round trips: closed ones in the order they were sold, then any still held at the end date. */
+  positions: Position[];
   totalCost: number;
   /** Portfolio at the end date, after that week's trades. */
   holdings: Holding[];
@@ -181,12 +214,17 @@ export function planAt(
     .sort();
 
   const exits: string[] = [];
+  const exitReasons: Record<string, string> = {};
   for (const sym of held) {
     const close = panel.stocks[sym]?.close[i];
     const e = emas[sym]?.[i];
     const belowEma = close != null && e != null && close < e;
     const outOfTop = monthEnd && (rank.get(sym) ?? Infinity) >= picks;
-    if (belowEma || outOfTop) exits.push(sym);
+    if (!belowEma && !outOfTop) continue;
+    exits.push(sym);
+    const emaText = "Closed below 10W EMA";
+    const rankText = `Outside top ${picks} by Sortino at month-end`;
+    exitReasons[sym] = belowEma && outOfTop ? `${emaText}; ${rankText}` : belowEma ? emaText : rankText;
   }
 
   // Month-ends also refill empty slots. Mid-month, a slot only reopens through an exit.
@@ -201,13 +239,23 @@ export function planAt(
   return {
     kind: "trade",
     exits,
+    exitReasons,
     replacements: candidates.slice(0, exits.length),
     fills: candidates.slice(exits.length),
   };
 }
 
 /** Sell every share of the given stocks at week i's opening price. Proceeds go to cash. */
-function sellInFull(panel: Panel, port: Portfolio, syms: string[], i: number, week: string, costsOn: boolean, trades: Trade[]): void {
+function sellInFull(
+  panel: Panel,
+  port: Portfolio,
+  syms: string[],
+  i: number,
+  week: string,
+  costsOn: boolean,
+  trades: Trade[],
+  reasonOf: (sym: string) => string,
+): void {
   for (const sym of syms) {
     const held = port.shares[sym] ?? 0;
     const p = tradePrice(panel, sym, i);
@@ -216,32 +264,44 @@ function sellInFull(panel: Panel, port: Portfolio, syms: string[], i: number, we
     const cost = costsOn ? sellCost(value) : 0;
     port.shares[sym] = 0;
     port.cash += value - cost;
-    trades.push({ week, symbol: sym, side: "SELL", value, cost });
+    trades.push({ week, symbol: sym, side: "SELL", price: p, shares: held, value, cost, reason: reasonOf(sym) });
   }
 }
 
 /** Buy one stock with `budget` of cash, costs included, at week i's opening price. Unused cash stays. */
-function buyOne(panel: Panel, port: Portfolio, sym: string, budget: number, i: number, week: string, costsOn: boolean, trades: Trade[]): void {
+function buyOne(
+  panel: Panel,
+  port: Portfolio,
+  sym: string,
+  budget: number,
+  i: number,
+  week: string,
+  costsOn: boolean,
+  trades: Trade[],
+  reason: string,
+): void {
   const p = tradePrice(panel, sym, i);
   if (p == null || budget <= 1) return;
   const ratio = costsOn ? 1 + buyCost(1) : 1; // costs are linear in value
   const v = budget / ratio;
   const cost = costsOn ? buyCost(v) : 0;
-  port.shares[sym] = (port.shares[sym] ?? 0) + v / p;
+  const shares = v / p;
+  port.shares[sym] = (port.shares[sym] ?? 0) + shares;
   port.cash -= v + cost;
-  trades.push({ week, symbol: sym, side: "BUY", value: v, cost });
+  trades.push({ week, symbol: sym, side: "BUY", price: p, shares, value: v, cost, reason });
 }
 
 /** Any cash left over goes into LiquidBees (at its opening price). */
-function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, trades: Trade[]): void {
+function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, trades: Trade[], reason: string): void {
   const parkPrice = tradePrice(panel, PARK, i);
   if (parkPrice != null && port.cash > 1) {
     const ratio = costsOn ? 1 + buyCost(1) : 1;
     const v = port.cash / ratio;
     const cost = costsOn ? buyCost(v) : 0;
-    port.shares[PARK] = (port.shares[PARK] ?? 0) + v / parkPrice;
+    const shares = v / parkPrice;
+    port.shares[PARK] = (port.shares[PARK] ?? 0) + shares;
     port.cash -= v + cost;
-    trades.push({ week, symbol: PARK, side: "BUY", value: v, cost });
+    trades.push({ week, symbol: PARK, side: "BUY", price: parkPrice, shares, value: v, cost, reason });
   }
 }
 
@@ -255,31 +315,100 @@ function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsO
 function executeTrade(
   panel: Panel,
   port: Portfolio,
-  exits: string[],
-  replacements: string[],
-  fills: string[],
+  action: Extract<Action, { kind: "trade" }>,
   i: number,
   week: string,
   costsOn: boolean,
 ): Trade[] {
   const trades: Trade[] = [];
-  sellInFull(panel, port, exits, i, week, costsOn, trades);
+  sellInFull(panel, port, action.exits, i, week, costsOn, trades, (sym) => action.exitReasons[sym] ?? "Sold");
 
-  const entrants = [...replacements, ...fills].filter((s) => tradePrice(panel, s, i) != null);
+  // Pair each replacement with the exit it replaces (by position) before dropping any stock without a price.
+  const entrants = [
+    ...action.replacements.map((symbol, k) => ({ symbol, reason: `Replaces ${action.exits[k]}` })),
+    ...action.fills.map((symbol) => ({ symbol, reason: "Fills an empty slot" })),
+  ].filter((e) => tradePrice(panel, e.symbol, i) != null);
   if (entrants.length > 0) {
-    sellInFull(panel, port, [PARK], i, week, costsOn, trades);
+    sellInFull(panel, port, [PARK], i, week, costsOn, trades, () => "Parked cash redeployed into new entrants");
     const each = port.cash / entrants.length;
-    for (const sym of entrants) buyOne(panel, port, sym, each, i, week, costsOn, trades);
+    for (const e of entrants) buyOne(panel, port, e.symbol, each, i, week, costsOn, trades, e.reason);
   }
 
-  parkCash(panel, port, i, week, costsOn, trades);
+  parkCash(panel, port, i, week, costsOn, trades, "Unused cash parked in LiquidBees");
   return trades;
 }
 
 /** Carry out a planned action at week i (opening prices of week i). */
 function execute(panel: Panel, port: Portfolio, action: Action, i: number, week: string, costsOn: boolean): Trade[] {
   if (action.kind === "hold") return [];
-  return executeTrade(panel, port, action.exits, action.replacements, action.fills, i, week, costsOn);
+  return executeTrade(panel, port, action, i, week, costsOn);
+}
+
+/**
+ * Pair each stock's buy with its later sale, in trade order. A stock is never partly sold, so each sale closes
+ * the open round trip in full. Stocks still held at the end are closed at their end-date close, with the sell
+ * costs they would incur deducted, so open and closed rows are comparable.
+ */
+function buildPositions(
+  panel: Panel,
+  trades: Trade[],
+  holdings: Holding[],
+  endWeek: string,
+  costsOn: boolean,
+): Position[] {
+  type Open = { entry: Trade; units: number; invested: number };
+  const open = new Map<string, Open>();
+  const closed: Position[] = [];
+
+  const toPosition = (o: Open, exit: { week: string; price: number; reason: string }, proceeds: number, status: "closed" | "open"): Position => {
+    const pnl = proceeds - o.invested;
+    return {
+      symbol: o.entry.symbol,
+      status,
+      entryWeek: o.entry.week,
+      entryPrice: o.entry.price,
+      units: o.units,
+      invested: o.invested,
+      entryReason: o.entry.reason,
+      exitWeek: exit.week,
+      exitPrice: exit.price,
+      exitReason: exit.reason,
+      daysHeld: Math.round((Date.parse(exit.week) - Date.parse(o.entry.week)) / 86400000),
+      proceeds,
+      pnl,
+      returnPct: o.invested > 0 ? pnl / o.invested : 0,
+    };
+  };
+
+  for (const t of trades) {
+    if (t.symbol === PARK) continue;
+    if (t.side === "BUY") {
+      const o = open.get(t.symbol);
+      if (o) {
+        o.units += t.shares;
+        o.invested += t.value + t.cost;
+      } else {
+        open.set(t.symbol, { entry: t, units: t.shares, invested: t.value + t.cost });
+      }
+    } else {
+      const o = open.get(t.symbol);
+      if (!o) continue;
+      open.delete(t.symbol);
+      closed.push(
+        toPosition(o, { week: t.week, price: t.price, reason: t.reason }, t.value - t.cost, "closed"),
+      );
+    }
+  }
+
+  const stillOpen: Position[] = [];
+  for (const [sym, o] of open) {
+    const h = holdings.find((x) => x.symbol === sym);
+    const price = h?.price ?? o.entry.price;
+    const value = o.units * price;
+    const notionalSell = costsOn ? sellCost(value) : 0;
+    stillOpen.push(toPosition(o, { week: endWeek, price, reason: "Still held at the end date (marked at its close)" }, value - notionalSell, "open"));
+  }
+  return [...closed, ...stillOpen];
 }
 
 function markValue(panel: Panel, port: Portfolio, i: number): number {
@@ -358,7 +487,7 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   const equity: number[] = [];
 
   // Week i0: the capital goes into LiquidBees at the opening price, until the first month-end fill.
-  parkCash(panel, port, i0, weeks[i0], params.costs, trades);
+  parkCash(panel, port, i0, weeks[i0], params.costs, trades, "Starting capital parked in LiquidBees");
   equity.push(markValue(panel, port, i0));
   let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0));
 
@@ -407,6 +536,7 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
     benchmarks,
     metrics: { strategy: computeMetrics(equity), benchmarks: benchMetrics },
     trades,
+    positions: buildPositions(panel, trades, holdings, weeks[iN], params.costs),
     totalCost: trades.reduce((s, t) => s + t.cost, 0),
     holdings,
     cash: port.cash,

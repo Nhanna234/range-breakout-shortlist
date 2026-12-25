@@ -151,7 +151,7 @@ test("at a month-end the best-scored stocks fill the empty slots, and the rest o
   );
   // End on 27 Jan, a month-end with nothing held: the next action fills both slots with HIGH and MID.
   const early = runBacktest(panel, { ...params(false, 2), end: W[3] });
-  assert.deepEqual(early.nextAction, { kind: "trade", exits: [], replacements: [], fills: ["HIGH", "MID"] });
+  assert.deepEqual(early.nextAction, { kind: "trade", exits: [], exitReasons: {}, replacements: [], fills: ["HIGH", "MID"] });
   assert.deepEqual(early.nextPicks.map((p) => [p.symbol, p.role]), [["HIGH", "fill"], ["MID", "fill"]]);
   // By 24 Feb both slots are filled, and nothing is outside the top two, so there is no trade.
   const res = runBacktest(panel, { ...params(false, 2), end: W[7] });
@@ -328,6 +328,93 @@ test("annual CAGR of 1% a week matches 1.01^52 - 1", () => {
 test("max drawdown is measured from the peak", () => {
   const m = computeMetrics([100, 120, 90, 110]);
   assert.ok(Math.abs(m.maxDrawdown - (90 / 120 - 1)) < 1e-12);
+});
+
+test("the position log: entry and exit prices, days held, units, rupee P&L, return % and reasons", () => {
+  // Same as the next-open test: bought at the open of 3 Feb (120, week 4), sold at the open of 24 Feb (40, week 7).
+  // No costs. Invested 1,00,000 buys 833.33 units; they sell for 33,333.33, a loss of 66,666.67 (-66.67%).
+  const close = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const open = [100, 100, 100, 100, 120, 120, 120, 40, 40, 40, 40, 40];
+  const panel = panelWith(
+    { AAA: { close, open, score: [3, 3, 3, 3, 3, 3, null, null, null, null, null, null] } },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 1));
+  assert.equal(res.positions.length, 1);
+  const p = res.positions[0];
+  assert.equal(p.symbol, "AAA");
+  assert.equal(p.status, "closed");
+  assert.equal(p.entryWeek, W[4]);
+  assert.equal(p.entryPrice, 120);
+  assert.equal(p.exitWeek, W[7]);
+  assert.equal(p.exitPrice, 40);
+  assert.equal(p.daysHeld, 21);
+  assert.ok(Math.abs(p.units - 100000 / 120) < 1e-6, `units ${p.units}`);
+  assert.ok(Math.abs(p.invested - 100000) < 1e-6, `invested ${p.invested}`);
+  assert.ok(Math.abs(p.proceeds - (100000 / 120) * 40) < 1e-6, `proceeds ${p.proceeds}`);
+  assert.ok(Math.abs(p.pnl - ((100000 / 120) * 40 - 100000)) < 1e-6, `pnl ${p.pnl}`);
+  assert.ok(Math.abs(p.returnPct - (p.pnl / p.invested)) < 1e-12);
+  assert.ok(Math.abs(p.returnPct - -2 / 3) < 1e-6, `return ${p.returnPct}`);
+  assert.equal(p.entryReason, "Fills an empty slot");
+  assert.equal(p.exitReason, "Closed below 10W EMA");
+});
+
+test("the position log charges buy and sell costs: P&L is proceeds net of sell costs minus cash paid including buy costs", () => {
+  const close = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const open = [100, 100, 100, 100, 120, 120, 120, 40, 40, 40, 40, 40];
+  const panel = panelWith(
+    { AAA: { close, open, score: [3, 3, 3, 3, 3, 3, null, null, null, null, null, null] } },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(true, 1));
+  const buy = res.trades.find((t) => t.symbol === "AAA" && t.side === "BUY")!;
+  const sell = res.trades.find((t) => t.symbol === "AAA" && t.side === "SELL")!;
+  const p = res.positions[0];
+  assert.ok(Math.abs(p.invested - (buy.value + buy.cost)) < 1e-6, `invested ${p.invested}`);
+  assert.ok(Math.abs(p.proceeds - (sell.value - sell.cost)) < 1e-6, `proceeds ${p.proceeds}`);
+  assert.ok(Math.abs(p.pnl - (sell.value - sell.cost - buy.value - buy.cost)) < 1e-6, `pnl ${p.pnl}`);
+  assert.ok(p.pnl < 0 && p.pnl > -66666.67, `costs should only add to the loss: ${p.pnl}`);
+});
+
+test("the position log names the replacement and the EMA exit, and marks open positions at the end date", () => {
+  // Same as the EMA-replacement test (picks = 2): AAA is sold at the open of 24 Feb (week 7) and CCC replaces it.
+  // BBB is still held at the end and must appear as open, marked at its close.
+  const aaa = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const aScore: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null];
+  const panel = panelWith(
+    {
+      AAA: { close: aaa, score: aScore },
+      BBB: { close: flat, score: Array(N).fill(2) },
+      CCC: { close: flat, score: Array(N).fill(1) },
+      DDD: { close: flat, score: Array(N).fill(0.5) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 2));
+  const aPos = res.positions.find((p) => p.symbol === "AAA")!;
+  assert.equal(aPos.status, "closed");
+  assert.equal(aPos.exitReason, "Closed below 10W EMA");
+  assert.equal(aPos.daysHeld, 21);
+
+  const cPos = res.positions.find((p) => p.symbol === "CCC")!;
+  assert.equal(cPos.status, "open");
+  assert.equal(cPos.entryWeek, W[7]);
+  assert.equal(cPos.entryReason, "Replaces AAA");
+  assert.equal(cPos.exitWeek, W[N - 1]);
+  assert.equal(cPos.daysHeld, 28);
+  assert.match(cPos.exitReason, /end date/);
+
+  const bPos = res.positions.find((p) => p.symbol === "BBB")!;
+  assert.equal(bPos.status, "open");
+  assert.equal(bPos.entryReason, "Fills an empty slot");
+
+  // Open positions are marked at the end-date close, less the sell costs they would incur (costs are off here).
+  assert.equal(res.positions.length, 3);
+  const cHold = res.holdings.find((h) => h.symbol === "CCC")!;
+  assert.ok(Math.abs(cPos.proceeds - cHold.value) < 1e-6, `CCC proceeds ${cPos.proceeds} vs holding ${cHold.value}`);
 });
 
 console.log(`\n${passed} backtest tests passed`);
