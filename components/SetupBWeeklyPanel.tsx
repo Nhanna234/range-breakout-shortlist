@@ -14,6 +14,10 @@ import { RISK_FREE_ANNUAL } from "@/lib/weekly";
 
 type SubTab = "settings" | "rules" | "results" | "positions" | "trades" | "next";
 
+const DEFAULT_START = "2025-01-01";
+/** Today's date in India, YYYY-MM-DD. */
+const todayIst = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
 const inr = (v: number) => v.toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const pct = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(d)}%`);
 const num = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
@@ -152,6 +156,7 @@ export default function SetupBWeeklyPanel() {
   const [costPct, setCostPct] = useState(SETUP_B_DEFAULTS.cost * 100);
   const [cashYieldPct, setCashYieldPct] = useState(SETUP_B_DEFAULTS.cashYield * 100);
   const [minAllocPct, setMinAllocPct] = useState(SETUP_B_DEFAULTS.minAllocFrac * 100);
+  const [requireTemplate, setRequireTemplate] = useState(SETUP_B_DEFAULTS.requireTemplate);
   const [result, setResult] = useState<SetupBBacktestResult | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [ranAt, setRanAt] = useState<string | null>(null);
@@ -172,8 +177,10 @@ export default function SetupBWeeklyPanel() {
       .then((p) => {
         if (cancelled) return;
         setPanel(p);
-        setStart(p.weeks[0] ?? "");
-        setEnd(p.weeks[p.weeks.length - 1] ?? "");
+        const first = p.weeks[0] ?? "";
+        const last = p.weeks[p.weeks.length - 1] ?? "";
+        setStart(DEFAULT_START >= first && DEFAULT_START <= last ? DEFAULT_START : first);
+        setEnd(todayIst());
       })
       .catch((e: Error) => !cancelled && setPanelError(e.message))
       .finally(() => !cancelled && setLoading(false));
@@ -194,6 +201,7 @@ export default function SetupBWeeklyPanel() {
         cost: costPct / 100,
         cashYield: cashYieldPct / 100,
         minAllocFrac: minAllocPct / 100,
+        requireTemplate,
       });
       setResult(r);
       setRanAt(new Date().toLocaleTimeString("en-IN"));
@@ -236,11 +244,11 @@ export default function SetupBWeeklyPanel() {
             </label>
             <label className="text-sm">
               Start date
-              <input type="date" className="ml-2 rounded border px-2 py-1" value={start} min={panel?.weeks[0]} max={panel?.weeks[panel.weeks.length - 1]} onChange={(e) => setStart(e.target.value)} />
+              <input type="date" className="ml-2 rounded border px-2 py-1" value={start} min={panel?.weeks[0]} max={todayIst()} onChange={(e) => setStart(e.target.value)} />
             </label>
             <label className="text-sm">
               End date
-              <input type="date" className="ml-2 rounded border px-2 py-1" value={end} min={panel?.weeks[0]} max={panel?.weeks[panel.weeks.length - 1]} onChange={(e) => setEnd(e.target.value)} />
+              <input type="date" className="ml-2 rounded border px-2 py-1" value={end} min={panel?.weeks[0]} max={todayIst()} onChange={(e) => setEnd(e.target.value)} />
             </label>
             <label className="text-sm">
               Capital (₹)
@@ -257,6 +265,10 @@ export default function SetupBWeeklyPanel() {
             <label className="text-sm">
               Cash yield (% a year)
               <input type="number" step={0.5} min={0} max={20} className="ml-2 w-20 rounded border px-2 py-1" value={cashYieldPct} onChange={(e) => setCashYieldPct(Number(e.target.value))} />
+            </label>
+            <label className="text-sm">
+              <input type="checkbox" className="mr-1" checked={requireTemplate} onChange={(e) => setRequireTemplate(e.target.checked)} />
+              Only stocks passing Minervini&apos;s weekly trend template
             </label>
             <label className="text-sm">
               Minimum buy (% of target)
@@ -283,6 +295,7 @@ export default function SetupBWeeklyPanel() {
       {sub === "rules" && (
         <div className="mt-4 max-w-3xl space-y-3 text-sm">
           <p><strong>Universe:</strong> every stock in the selected index, using today&apos;s constituent list. No monthly shortlist step.</p>
+          <p><strong>Trend template (when on):</strong> a stock can be bought only in a week when, on weekly closes, it is above its 30-week and 40-week simple averages, the 30-week average is above the 40-week, the 40-week average is higher than four weeks earlier, the 10-week average is above the 30-week and 40-week, and the close is above the 10-week average. The close must also be at least 75% of the 52-week high (weekly highs). The 30%-above-52-week-low rule is already part of the signal; the relative-strength rule is not used. Held stocks are not sold when they leave the template; only the 10-week EMA exit applies.</p>
           <p><strong>Entry signal (weekly close):</strong> the recent high is the highest weekly close of the 52 weeks before the signal week, and it was 1 to 4 weeks back. Every close from that high week up to the week before the signal is at or above the 10-week EMA. The 10-week EMA slope over the last 10 weeks is strictly above +6%. The signal week&apos;s low is between 10% below and 5% above the 10-week EMA. Its weekly return is at least +5%, its close is above the EMA, its closing range is at least 0.60 of the week&apos;s high-low range, its close is at least 30% above the 52-week low, and its close is no more than 1.7 times the EMA. The stock needs at least 24 weeks of history.</p>
           <p><strong>Ranking:</strong> qualifying stocks are ranked by close divided by the 52-week low, highest first. Free slots are filled from the top.</p>
           <p><strong>Exit:</strong> a held stock whose weekly close is below its 10-week EMA is sold. The 1.7x extension exit from the monthly Setup B is not used.</p>

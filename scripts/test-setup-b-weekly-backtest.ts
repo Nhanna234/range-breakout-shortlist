@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Panel } from "../lib/backtest";
 import { runSetupBBacktest, SETUP_B_DEFAULTS, type SetupBParams } from "../lib/setup-b-weekly-backtest";
 import { emaFromFirstClose } from "../lib/setup-b-weekly";
+import { templateFlags, sma } from "../lib/minervini-weekly";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -146,6 +147,39 @@ test("a panel with no weekly highs and lows is rejected with a rebuild message",
 
 test("a date range with no weeks in the data is rejected", () => {
   assert.throws(() => runSetupBBacktest(panelOf({ A: stock() }), params({ start: "2099-01-01", end: "2099-12-31" })), /no weeks/);
+});
+
+test("simple moving average: trailing mean, null until n values exist", () => {
+  const m = sma([1, 2, 3, 4, 5], 3);
+  assert.deepEqual(m, [null, null, 2, 3, 4]);
+});
+
+test("Minervini template: a steady uptrend passes once there is enough history", () => {
+  const closes = Array.from({ length: 120 }, (_, i) => 100 * Math.pow(1.01, i));
+  const flags = templateFlags(closes, closes.map((c) => c * 1.002));
+  assert.equal(flags.slice(0, 43).some(Boolean), false, "no flag before the 40-week rise can be measured");
+  assert.equal(flags[119], true);
+});
+
+test("Minervini template: a steady downtrend never passes", () => {
+  const closes = Array.from({ length: 120 }, (_, i) => 100 * Math.pow(0.99, i));
+  const flags = templateFlags(closes, closes.map((c) => c * 1.002));
+  assert.equal(flags.some(Boolean), false);
+});
+
+test("Minervini template: a stock more than 25% below its 52-week high fails", () => {
+  const closes = Array.from({ length: 120 }, (_, i) => (i < 90 ? 100 * Math.pow(1.01, i) : 100 * Math.pow(1.01, 89) * 0.6));
+  const flags = templateFlags(closes, closes.map((c) => c * 1.002));
+  assert.equal(flags[119], false, "close is 40% below the high");
+});
+
+test("with the template required, a signal is bought only in weeks the template holds", () => {
+  const s = stock();
+  const flags = templateFlags(s.close, s.high);
+  const withT = runSetupBBacktest(panelOf({ A: s }), params({ requireTemplate: true }));
+  const withoutT = runSetupBBacktest(panelOf({ A: s }), params({ requireTemplate: false }));
+  assert.equal(withoutT.trades.filter((t) => t.side === "BUY").length, 1, "without the template the signal buys");
+  assert.equal(withT.trades.filter((t) => t.side === "BUY").length, flags[SIGNAL] ? 1 : 0);
 });
 
 console.log(`\n${passed} weekly Setup B backtest tests passed`);

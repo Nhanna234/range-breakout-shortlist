@@ -13,6 +13,7 @@
 //   - No slippage and no whole-share rounding, matching the monthly Setup B engine.
 import type { Panel, Metrics, Trade, Position } from "./backtest";
 import { computeMetrics } from "./backtest";
+import { templateFlags } from "./minervini-weekly";
 import {
   evaluateSetupBWeekly,
   emaFromFirstClose,
@@ -32,6 +33,8 @@ export interface SetupBParams {
   cashYield: number;
   /** A buy is skipped if its allocation is below this fraction of the target. */
   minAllocFrac: number;
+  /** Only stocks that pass Minervini's weekly trend template in that week can be bought. */
+  requireTemplate: boolean;
 }
 
 export const SETUP_B_DEFAULTS: SetupBParams = {
@@ -42,6 +45,7 @@ export const SETUP_B_DEFAULTS: SetupBParams = {
   cost: 0.01,
   cashYield: 0.06,
   minAllocFrac: 0.2,
+  requireTemplate: true,
 };
 
 export interface SetupBHolding {
@@ -87,6 +91,8 @@ interface Segment {
   candles: Candle[];
   closes: number[];
   ema: number[];
+  /** Minervini weekly trend template, per bar of this run. */
+  template: boolean[];
 }
 
 interface Prepared {
@@ -125,7 +131,8 @@ function prepare(weeks: string[], s: StockData): Prepared {
     }
     const closes = candles.map((c) => c.close);
     const ema = emaFromFirstClose(closes, SETUP_B_WEEKLY.emaSpan);
-    segments.push({ from: p, to: q, candles, closes, ema });
+    const template = templateFlags(closes, candles.map((c) => c.high));
+    segments.push({ from: p, to: q, candles, closes, ema, template });
     for (let k = p; k <= q; k++) segOf[k] = segments.length - 1;
     p = q + 1;
   }
@@ -137,6 +144,13 @@ function evalAt(prep: Prepared, p: number): SetupBWeeklyEval | null {
   if (si < 0) return null;
   const seg = prep.segments[si];
   return evaluateSetupBWeekly(seg.candles, p - seg.from, SETUP_B_WEEKLY, { closes: seg.closes, ema: seg.ema });
+}
+
+function templateAt(prep: Prepared, p: number): boolean {
+  const si = prep.segOf[p];
+  if (si < 0) return false;
+  const seg = prep.segments[si];
+  return seg.template[p - seg.from];
 }
 
 function emaAt(prep: Prepared, p: number): number | null {
@@ -274,6 +288,7 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
     const candidates: SetupBPick[] = [];
     for (const sym of syms) {
       if (held.has(sym)) continue;
+      if (params.requireTemplate && !templateAt(preps.get(sym)!, p)) continue;
       const ev = evalAt(preps.get(sym)!, p);
       if (!ev || !ev.signal) continue;
       candidates.push({
