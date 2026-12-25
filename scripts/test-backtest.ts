@@ -105,7 +105,7 @@ test("unfilled slots are parked in LiquidBees", () => {
   assert.deepEqual(res.nextAction, { kind: "hold" }); // 11 Mar is not a month-end and nothing is below its EMA
 });
 
-test("the best-scored stocks are chosen at a month-end when there are more candidates than slots", () => {
+test("at a month-end the best-scored stocks fill the empty slots, and the rest of the capital stays in LiquidBees", () => {
   const panel = panelWith(
     {
       LOW: { close: flat, score: Array(N).fill(0.5) },
@@ -115,15 +115,20 @@ test("the best-scored stocks are chosen at a month-end when there are more candi
     flat,
     N,
   );
-  // End on 24 Feb, a month-end, so the next action is the month-end rebalance.
+  // End on 27 Jan, a month-end with nothing held: the next action fills both slots with HIGH and MID.
+  const early = runBacktest(panel, { ...params(false, 2), end: W[3] });
+  assert.deepEqual(early.nextAction, { kind: "trade", exits: [], replacements: [], fills: ["HIGH", "MID"] });
+  assert.deepEqual(early.nextPicks.map((p) => [p.symbol, p.role]), [["HIGH", "fill"], ["MID", "fill"]]);
+  // By 24 Feb both slots are filled, and nothing is outside the top two, so there is no trade.
   const res = runBacktest(panel, { ...params(false, 2), end: W[7] });
-  assert.deepEqual(res.nextAction, { kind: "rebalance", buys: ["HIGH", "MID"] });
-  assert.deepEqual(res.nextPicks.map((p) => p.symbol), ["HIGH", "MID"]);
+  assert.deepEqual(res.holdings.map((h) => h.symbol).filter((s) => s !== PARK).sort(), ["HIGH", "MID"]);
+  assert.deepEqual(res.nextAction, { kind: "hold" });
 });
 
-test("between month-ends the portfolio does not change, even when the ranking does", () => {
+test("between month-ends a change in the ranking does not trade until the next month-end", () => {
   // Picks = 1. A ranks first until week 3, then C jumps to the top in mid-February (week 5). No stock closes
-  // below its EMA, so trading only happens at month-ends: 27 Jan (buy A, executed 3 Feb) and 24 Feb (buy C, executed 2 Mar).
+  // below its EMA. Trades happen at 27 Jan (buy A, executed 3 Feb) and at 24 Feb (A is out of the top 1, so it is
+  // swapped for C, executed 2 Mar). Nothing traded in mid-February.
   const panel = panelWith(
     {
       AAA: { close: flat, score: Array(N).fill(3) },
@@ -139,6 +144,47 @@ test("between month-ends the portfolio does not change, even when the ranking do
   const toC = res.trades.filter((t) => t.symbol === "CCC" && t.side === "BUY");
   assert.equal(toC.length, 1);
   assert.equal(toC[0].week, W[8]);
+});
+
+test("at a month-end a holding outside the top N is swapped for the best unheld stock; the others are not resized", () => {
+  // Picks = 2. A and B are the top two until C overtakes B in mid-February. At the 24 Feb month-end (week 7) the
+  // ranking is C, A, B, so B is outside the top two and is sold at week 8. C, the best unheld stock, replaces it.
+  const panel = panelWith(
+    {
+      AAA: { close: flat, score: Array(N).fill(3) },
+      BBB: { close: flat, score: Array(N).fill(2) },
+      CCC: { close: flat, score: [1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 5, 5] },
+      DDD: { close: flat, score: Array(N).fill(0.5) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 2));
+  const w8 = res.trades.filter((t) => t.week === W[8] && t.symbol !== PARK);
+  assert.deepEqual(w8.filter((t) => t.side === "SELL").map((t) => t.symbol), ["BBB"]);
+  assert.deepEqual(w8.filter((t) => t.side === "BUY").map((t) => t.symbol), ["CCC"]);
+  assert.ok(Math.abs(w8.find((t) => t.side === "BUY")!.value - 50000) < 1);
+  // AAA was bought once (at the first month-end) and never resized.
+  assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "BUY").length, 1);
+  assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "SELL").length, 0);
+});
+
+test("a month-end with the same top N does not trade, even when a winner's weight drifts", () => {
+  // Picks = 2: A and B are the top two throughout. A doubles in week 5, so it drifts to two-thirds of the portfolio.
+  const panel = panelWith(
+    {
+      AAA: { close: [100, 100, 100, 100, 100, 200, 200, 200, 200, 200, 200, 200], score: Array(N).fill(3) },
+      BBB: { close: flat, score: Array(N).fill(2) },
+      CCC: { close: flat, score: Array(N).fill(1) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 2));
+  assert.deepEqual([...new Set(res.trades.map((t) => t.week))].sort(), [W[0], W[4]]);
+  const a = res.holdings.find((h) => h.symbol === "AAA")!;
+  assert.ok(a.weight > 0.6, `AAA weight ${a.weight}`);
+  assert.deepEqual(res.nextAction, { kind: "hold" });
 });
 
 test("a stock that closes below its 10W EMA is sold and replaced by the strongest eligible stock not held", () => {
@@ -180,6 +226,33 @@ test("an exit with no eligible replacement parks the proceeds in LiquidBees", ()
   assert.equal(res.holdings.find((h) => h.symbol === "AAA"), undefined, "AAA is sold");
   const park = res.holdings.find((h) => h.symbol === PARK);
   assert.ok(park && Math.abs(park.weight - 1) < 1e-9, `park weight ${park?.weight}`);
+  assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
+});
+
+test("one replacement per exit: with more exits than candidates, the surplus proceeds stay in LiquidBees", () => {
+  // Picks = 3. A, B and C are bought at the 27 Jan month-end, each 1/3. In week 6 all three fall below their EMA
+  // and are sold at week 7, when they close at 50. Only D is free to buy, so it takes one exit's proceeds (1/6 of the
+  // capital) and the other two thirds stay in LiquidBees.
+  const drop = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const gone: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null];
+  const panel = panelWith(
+    {
+      AAA: { close: drop, score: gone },
+      BBB: { close: drop, score: gone.map((s) => (s == null ? null : 2)) },
+      CCC: { close: drop, score: gone.map((s) => (s == null ? null : 1.5)) },
+      DDD: { close: flat, score: Array(N).fill(1) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 3));
+  const w7 = res.trades.filter((t) => t.week === W[7] && t.symbol !== PARK);
+  assert.deepEqual(w7.filter((t) => t.side === "SELL").map((t) => t.symbol).sort(), ["AAA", "BBB", "CCC"]);
+  const buys = w7.filter((t) => t.side === "BUY");
+  assert.deepEqual(buys.map((t) => t.symbol), ["DDD"]);
+  assert.ok(Math.abs(buys[0].value - 100000 / 3 / 2) < 1, `bought ${buys[0].value}`);
+  const park = res.holdings.find((h) => h.symbol === PARK);
+  assert.ok(park && Math.abs(park.value - (100000 / 3) / 2 * 2) < 1, `parked ${park?.value}`);
   assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
 });
 

@@ -97,11 +97,12 @@ Every column in both tables can be sorted by clicking its heading. Empty values 
 
 ## Backtest tab
 
-Monthly-rebalanced, equal-weight backtest of the monthly shortlist + weekly 10W EMA exit rule:
+Sortino-ranked backtest of the monthly shortlist with a weekly 10W EMA exit and a monthly rank check. Weights are never rebalanced:
 
-- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). Top 10 are held, 10% each.
-- Month-end rebalance: at the last weekly close of each calendar month, the portfolio is rebuilt to the top 10 eligible stocks.
-- Weekly exit: a held stock whose weekly close is below its 10W EMA is sold, and the proceeds buy the highest-ranked eligible stock not already held. Nothing else changes between month-ends.
+- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). The portfolio holds up to 10 stocks, 10% each at entry.
+- Weekly exit: a held stock whose weekly close is below its 10W EMA is sold, and its proceeds buy the highest-ranked eligible stock not already held. One replacement per sale: if there are more sales than candidates, the surplus stays in LiquidBees.
+- Month-end check: at the last weekly close of each calendar month, a held stock outside the top 10 by Sortino (or with no Sortino that week) is sold and replaced the same way. Empty slots are then filled from the top unheld stocks, each up to 10% of the portfolio, paid from LiquidBees.
+- Holdings are not resized, so a winner keeps its larger weight until it is sold.
 - Signal at the close of week t, trades at the close of week t+1. Unfilled slots and leftover cash go to LiquidBees.
 - Costs (on by default), from `lib/costs.ts`: STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those, Rs 15.34 DP per stock sold. Zero brokerage on delivery. Check the rates against Zerodha's charges page.
 - Benchmarks: Nifty 50 (`^NSEI`) and Nifty 500 (`^CRSLDX`) price indices, bought and held from the start date.

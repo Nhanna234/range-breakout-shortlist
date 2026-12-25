@@ -1,14 +1,17 @@
-// Monthly-rebalanced, equal-weight backtest of the monthly shortlist + weekly 10W EMA exit rule.
+// Sortino-ranked, equal-slot backtest with a weekly 10W EMA exit and a monthly rank check.
 // Pure functions: the same code runs in the browser (for date/cost changes) and in tests.
 //
 // Rules:
 //  - Eligible at week t: on the monthly shortlist (as of the prior completed month) and weekly close above
-//    its 10W EMA. Ranked by 52W Sortino, highest first.
-//  - Month-end rebalance: at the last weekly bar of each calendar month, the portfolio is rebuilt to the top N
-//    eligible stocks, each 1/N. Unfilled slots and leftover cash are parked in LiquidBees.
-//  - Weekly exit: at any week t, a held stock whose weekly close is below its 10W EMA is sold, and its proceeds
-//    buy the highest-ranked eligible stock that is not already held (one replacement per exit). If there is no
-//    candidate, the cash is parked in LiquidBees. Between month-ends, buys happen only as these replacements.
+//    its 10W EMA. Ranked by 52W Sortino, highest first. A stock with no Sortino that week has no rank.
+//  - Weekly exit: at any week t, a held stock whose weekly close is below its 10W EMA is sold.
+//  - Month-end check: at the last weekly bar of each calendar month, a held stock that is outside the top N
+//    by Sortino (or has no rank) is also sold. No other holding is resized: weights are not reset.
+//  - Replacement: each sale is replaced by the highest-ranked eligible stock that is not already held, with
+//    the sale proceeds split equally across the replacements. If there is no candidate, the cash is parked
+//    in LiquidBees.
+//  - Fill: at a month-end, any empty slots (fewer than N holdings) are filled from the top unheld stocks,
+//    each up to 1/N of the portfolio value, funded from LiquidBees. Slots with no candidate stay in LiquidBees.
 //  - Trades execute at the close of week t+1 (so no trade uses a price from before the signal).
 //  - Every buy and sell pays the Zerodha-style costs in lib/costs.ts (if costs are switched on).
 import { buyCost, sellCost } from "./costs";
@@ -65,10 +68,12 @@ export interface Holding {
   score: number | null;
 }
 
-/** What the strategy does at the next trade (decided at the close of the end week). */
+/**
+ * What the strategy does at the next trade (decided at the close of the end week).
+ * `replacements` are bought with the proceeds of `exits`; `fills` take empty slots (month-ends only).
+ */
 export type Action =
-  | { kind: "rebalance"; buys: string[] }
-  | { kind: "replace"; exits: string[]; buys: string[] }
+  | { kind: "trade"; exits: string[]; replacements: string[]; fills: string[] }
   | { kind: "hold" };
 
 export interface BacktestResult {
@@ -84,8 +89,8 @@ export interface BacktestResult {
   endValue: number;
   /** The next trade the rules call for, from the close of the end date. */
   nextAction: Action;
-  /** Stocks that the next trade would buy, with their Sortino at the end date. */
-  nextPicks: { symbol: string; score: number; weight: number }[];
+  /** Stocks that the next trade would buy, with their Sortino at the end date and their role in the trade. */
+  nextPicks: { symbol: string; score: number; role: "replacement" | "fill" }[];
 }
 
 interface Portfolio {
@@ -138,7 +143,11 @@ function rankEligible(panel: Panel, i: number): { symbol: string; score: number 
   return cands;
 }
 
-/** The action decided at the close of week i, given the holdings the portfolio has at that close. */
+/**
+ * The action decided at the close of week i, given the holdings the portfolio has at that close.
+ * Exits: a held stock closing below its 10W EMA (any week), or at a month-end a held stock ranked outside the
+ * top `picks` by Sortino (or with no rank). Candidates: the best-ranked eligible stocks not held.
+ */
 export function planAt(
   panel: Panel,
   port: Portfolio,
@@ -148,24 +157,35 @@ export function planAt(
   monthEnd: boolean,
 ): Action {
   const ranked = rankEligible(panel, i);
-  if (monthEnd) {
-    return { kind: "rebalance", buys: ranked.slice(0, picks).map((c) => c.symbol) };
-  }
+  const rank = new Map<string, number>();
+  ranked.forEach((c, k) => rank.set(c.symbol, k));
+  const held = Object.keys(port.shares)
+    .filter((s) => s !== PARK && port.shares[s] > 0)
+    .sort();
+
   const exits: string[] = [];
-  for (const [sym, n] of Object.entries(port.shares)) {
-    if (sym === PARK || n <= 0) continue;
+  for (const sym of held) {
     const close = panel.stocks[sym]?.close[i];
     const e = emas[sym]?.[i];
-    if (close != null && e != null && close < e) exits.push(sym);
+    const belowEma = close != null && e != null && close < e;
+    const outOfTop = monthEnd && (rank.get(sym) ?? Infinity) >= picks;
+    if (belowEma || outOfTop) exits.push(sym);
   }
-  if (exits.length === 0) return { kind: "hold" };
-  exits.sort();
-  const held = new Set(Object.keys(port.shares).filter((s) => port.shares[s] > 0));
-  const buys = ranked
-    .filter((c) => !held.has(c.symbol) && !exits.includes(c.symbol))
-    .slice(0, exits.length)
+
+  // Month-ends also refill empty slots. Mid-month, a slot only reopens through an exit.
+  const kept = held.length - exits.length;
+  const slots = monthEnd ? Math.max(0, picks - kept) : exits.length;
+  if (exits.length === 0 && slots === 0) return { kind: "hold" };
+
+  const heldSet = new Set(held);
+  const candidates = ranked
+    .filter((c) => !heldSet.has(c.symbol))
+    .slice(0, slots)
     .map((c) => c.symbol);
-  return { kind: "replace", exits, buys };
+  const replacements = candidates.slice(0, exits.length);
+  const fills = candidates.slice(exits.length);
+  if (exits.length === 0 && candidates.length === 0) return { kind: "hold" };
+  return { kind: "trade", exits, replacements, fills };
 }
 
 /** Trade the portfolio to target weights at week i. Returns the trades made. */
@@ -235,18 +255,9 @@ function rebalance(
   return trades;
 }
 
-/** Replace exited holdings: sell them in full, and split the proceeds equally across the replacements. */
-function replaceExits(
-  panel: Panel,
-  port: Portfolio,
-  exits: string[],
-  buys: string[],
-  i: number,
-  week: string,
-  costsOn: boolean,
-): Trade[] {
-  const trades: Trade[] = [];
-  for (const sym of exits) {
+/** Sell every share of the given stocks at week i's prices. Their proceeds go to cash. */
+function sellInFull(panel: Panel, port: Portfolio, syms: string[], i: number, week: string, costsOn: boolean, trades: Trade[]): void {
+  for (const sym of syms) {
     const held = port.shares[sym] ?? 0;
     const p = stockPrice(panel, sym, i);
     if (held <= 0 || p == null) continue;
@@ -256,19 +267,72 @@ function replaceExits(
     port.cash += value - cost;
     trades.push({ week, symbol: sym, side: "SELL", value, cost });
   }
+}
 
-  const priced = buys.filter((s) => stockPrice(panel, s, i) != null);
-  if (priced.length > 0 && port.cash > 1) {
-    const each = port.cash / priced.length;
-    const ratio = costsOn ? 1 + buyCost(1) : 1; // costs are linear in value
-    for (const sym of priced) {
-      const p = stockPrice(panel, sym, i)!;
-      const v = each / ratio;
-      const cost = costsOn ? buyCost(v) : 0;
-      port.shares[sym] = (port.shares[sym] ?? 0) + v / p;
-      port.cash -= v + cost;
-      trades.push({ week, symbol: sym, side: "BUY", value: v, cost });
-    }
+/** Buy one stock with up to `budget` of cash (costs included), and at most `cap` of value. Unused cash stays. */
+function buyOne(
+  panel: Panel,
+  port: Portfolio,
+  sym: string,
+  budget: number,
+  cap: number,
+  i: number,
+  week: string,
+  costsOn: boolean,
+  trades: Trade[],
+): void {
+  const p = stockPrice(panel, sym, i);
+  if (p == null || budget <= 1) return;
+  const ratio = costsOn ? 1 + buyCost(1) : 1; // costs are linear in value
+  const v = Math.min(cap, budget / ratio);
+  const cost = costsOn ? buyCost(v) : 0;
+  port.shares[sym] = (port.shares[sym] ?? 0) + v / p;
+  port.cash -= v + cost;
+  trades.push({ week, symbol: sym, side: "BUY", value: v, cost });
+}
+
+/** Sell all LiquidBees into cash, so the cash can fund new positions. */
+function liquidatePark(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, trades: Trade[]): void {
+  sellInFull(panel, port, [PARK], i, week, costsOn, trades);
+}
+
+/**
+ * Carry out an exit-and-replace trade at week i.
+ * - Each exit is sold in full, and its proceeds buy one replacement (one for one). A replacement never takes
+ *   another exit's proceeds, so with fewer candidates than exits the surplus stays in LiquidBees.
+ * - Fills (empty slots, month-ends only) are funded from LiquidBees, each capped at 1/N of the portfolio value.
+ * - No other holding is touched.
+ */
+function executeTrade(
+  panel: Panel,
+  port: Portfolio,
+  exits: string[],
+  replacements: string[],
+  fills: string[],
+  picks: number,
+  i: number,
+  week: string,
+  costsOn: boolean,
+): Trade[] {
+  const trades: Trade[] = [];
+  const portfolioValue = markValue(panel, port, i);
+
+  const proceeds: number[] = [];
+  for (const sym of exits) {
+    const before = port.cash;
+    sellInFull(panel, port, [sym], i, week, costsOn, trades);
+    proceeds.push(port.cash - before);
+  }
+
+  replacements.forEach((sym, k) => {
+    if (k < proceeds.length) buyOne(panel, port, sym, proceeds[k], Infinity, i, week, costsOn, trades);
+  });
+
+  const fillable = fills.filter((s) => stockPrice(panel, s, i) != null);
+  if (fillable.length > 0) {
+    liquidatePark(panel, port, i, week, costsOn, trades);
+    const each = port.cash / fillable.length;
+    for (const sym of fillable) buyOne(panel, port, sym, each, portfolioValue / picks, i, week, costsOn, trades);
   }
 
   parkCash(panel, port, i, week, costsOn, trades);
@@ -299,14 +363,7 @@ function execute(
   costsOn: boolean,
 ): Trade[] {
   if (action.kind === "hold") return [];
-  if (action.kind === "rebalance") {
-    const target: Record<string, number> = {};
-    for (const sym of action.buys) target[sym] = 1 / picks;
-    const parked = (picks - action.buys.length) / picks;
-    if (parked > 0) target[PARK] = parked;
-    return rebalance(panel, port, target, i, week, costsOn);
-  }
-  return replaceExits(panel, port, action.exits, action.buys, i, week, costsOn);
+  return executeTrade(panel, port, action.exits, action.replacements, action.fills, picks, i, week, costsOn);
 }
 
 function markValue(panel: Panel, port: Portfolio, i: number): number {
@@ -413,7 +470,13 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   holdings.sort((a, b) => b.value - a.value);
 
   const nextAction = planAt(panel, port, emas, iN, params.picks, isMonthEnd(weeks, iN));
-  const nextBuys = nextAction.kind === "hold" ? [] : nextAction.buys;
+  const nextBuys: { symbol: string; role: "replacement" | "fill" }[] =
+    nextAction.kind === "hold"
+      ? []
+      : [
+          ...nextAction.replacements.map((symbol) => ({ symbol, role: "replacement" as const })),
+          ...nextAction.fills.map((symbol) => ({ symbol, role: "fill" as const })),
+        ];
   const benchmarks: Record<string, number[]> = {};
   const benchMetrics: Record<string, Metrics> = {};
   for (const [name, closes] of Object.entries(panel.benchmarks)) {
@@ -433,10 +496,10 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
     cash: port.cash,
     endValue,
     nextAction,
-    nextPicks: nextBuys.map((symbol) => ({
+    nextPicks: nextBuys.map(({ symbol, role }) => ({
       symbol,
       score: panel.stocks[symbol]?.score[iN] ?? 0,
-      weight: 1 / params.picks,
+      role,
     })),
   };
 }
