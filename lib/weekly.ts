@@ -5,6 +5,10 @@ export const WEEKLY_EMA_SPAN = 10;
 export const SORTINO_WEEKS = 52;
 /** Sortino is reported as this value when a stock has no down weeks (its ratio is unbounded). */
 export const SORTINO_CAP = 99;
+/** Annual risk-free rate (India, ~T-bill yield). Used as the Sortino target return. */
+export const RISK_FREE_ANNUAL = 0.065;
+/** The same rate expressed per week, compounded. */
+export const RISK_FREE_WEEKLY = Math.pow(1 + RISK_FREE_ANNUAL, 1 / 52) - 1;
 
 export interface WeekBar {
   /** Monday of the week, "YYYY-MM-DD" (Asia/Kolkata). */
@@ -25,17 +29,18 @@ export interface WeeklyMetrics {
 
 /**
  * Annualised Sortino ratio over the last `weeks` weekly returns.
- * Risk-free rate and target return are both 0. Downside deviation uses every return in the
- * window, with positive returns counted as zero. Returns null if there is not enough history.
+ * The target return is the weekly risk-free rate (6.5% a year), so the numerator is the excess
+ * return over that rate. Downside deviation uses every week in the window, counting only the
+ * weeks that fall below the target. Returns null if there is not enough history.
  */
 export function sortinoRatio(closes: number[], weeks = SORTINO_WEEKS): number | null {
   if (closes.length < weeks + 1) return null;
   const tail = closes.slice(-(weeks + 1));
-  const returns: number[] = [];
-  for (let i = 1; i < tail.length; i++) returns.push(tail[i] / tail[i - 1] - 1);
+  const excess: number[] = [];
+  for (let i = 1; i < tail.length; i++) excess.push(tail[i] / tail[i - 1] - 1 - RISK_FREE_WEEKLY);
 
-  const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
-  const downsideVar = returns.reduce((s, r) => s + Math.min(r, 0) ** 2, 0) / returns.length;
+  const mean = excess.reduce((s, r) => s + r, 0) / excess.length;
+  const downsideVar = excess.reduce((s, r) => s + Math.min(r, 0) ** 2, 0) / excess.length;
   const downside = Math.sqrt(downsideVar);
   if (downside === 0) return mean > 0 ? SORTINO_CAP : 0;
 

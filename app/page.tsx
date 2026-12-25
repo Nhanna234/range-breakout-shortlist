@@ -299,7 +299,7 @@ export default function Page() {
         <>
           <p className="mt-4 text-sm text-gray-600">
             Stocks on the monthly list whose last completed weekly close is above their 10-week EMA. Ranked by the annualised
-            Sortino ratio over the last 52 weeks (risk-free rate 0, target 0). Sortino values of {SORTINO_CAP} or more mean no down weeks in that period.
+            Sortino ratio over the last 52 weeks (risk-free rate 6.5% a year as the target). Sortino values of {SORTINO_CAP} or more mean no down weeks in that period.
           </p>
           {!data && <p className="mt-6 text-sm text-gray-600">Loading the monthly list first…</p>}
           {data?.error && <p className="mt-6 text-sm text-red-600">{data.error}</p>}

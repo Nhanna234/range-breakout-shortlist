@@ -1,6 +1,6 @@
 // Tests for the weekly checks (10W EMA and 52W Sortino). Run with: npm test
 import assert from "node:assert/strict";
-import { weeklyMetrics, sortinoRatio, SORTINO_CAP, type WeekBar } from "../lib/weekly";
+import { weeklyMetrics, sortinoRatio, SORTINO_CAP, RISK_FREE_WEEKLY, type WeekBar } from "../lib/weekly";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -57,12 +57,18 @@ test("Sortino with no down weeks is capped", () => {
   assert.equal(sortinoRatio(closes), SORTINO_CAP);
 });
 
-test("Sortino matches a hand calculation (alternating +2% / -1%)", () => {
-  // Mean weekly return 0.5%. Downside deviation = sqrt(26 * 0.01^2 / 52).
-  // Annualised: (0.005 * 52) / (dd * sqrt(52)) = 0.26 / (0.0070711 * 7.2111) ≈ 5.099
+test("Sortino matches a hand calculation (alternating +2% / -1%, 6.5% risk-free)", () => {
+  // Weekly risk-free rate rf = 1.065^(1/52) - 1 ≈ 0.0012117.
+  // Excess returns: +0.0187883 and -0.0112117, alternating. Mean excess = 0.0037883.
+  // Downside deviation = sqrt(26 * 0.0112117^2 / 52) ≈ 0.0079265.
+  // Annualised: (0.0037883 * 52) / (0.0079265 * sqrt(52)) ≈ 3.447
   const returns = Array.from({ length: 52 }, (_, i) => (i % 2 === 0 ? 0.02 : -0.01));
   const s = sortinoRatio(closesFromReturns(returns))!;
-  assert.ok(Math.abs(s - 5.099) < 0.01, `got ${s}`);
+  assert.ok(Math.abs(s - 3.447) < 0.01, `got ${s}`);
+});
+
+test("risk-free rate compounds to 6.5% a year", () => {
+  assert.ok(Math.abs(Math.pow(1 + RISK_FREE_WEEKLY, 52) - 1.065) < 1e-9);
 });
 
 test("Sortino uses only the last 52 weeks", () => {

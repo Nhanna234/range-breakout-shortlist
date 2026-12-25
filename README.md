@@ -89,7 +89,7 @@ Returns one row per symbol with:
 
 The second tab takes the stocks on the monthly list (for the selected index and settings) and keeps those whose last completed weekly close is above their 10-week EMA. Weekly data comes from Yahoo Finance (5 years, weekly bars). The week still in progress is dropped, so the signal lags by up to a week.
 
-Ranking is by the annualised Sortino ratio over the last 52 weekly returns, with a risk-free rate of 0 and a target return of 0. Downside deviation counts every weekly return in the window, with positive returns treated as zero. A stock with no down weeks is shown as 99 (the cap), so the value stays finite in JSON.
+Ranking is by the annualised Sortino ratio over the last 52 weekly returns, with a risk-free rate of 6.5% a year (converted to a weekly rate) as the target return. Downside deviation counts every week in the window, using only the weeks that fall below that target. A stock with no down weeks is shown as 99 (the cap), so the value stays finite in JSON.
 
 Weekly data is fetched live for the monthly list when the tab opens. It is not in the daily snapshot yet.
 
