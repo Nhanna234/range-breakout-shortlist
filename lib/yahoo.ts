@@ -31,6 +31,8 @@ function weekKeyIST(tsSeconds: number): string {
 interface RawBar {
   ts: number;
   close: number;
+  /** Opening price of the bar, adjusted for splits and bonuses the same way as the close. */
+  open?: number;
 }
 
 /**
@@ -67,13 +69,18 @@ async function fetchChart(
   }
   const ts: number[] = result.timestamp;
   const quote = result.indicators?.quote?.[0]?.close ?? [];
+  const rawOpen = result.indicators?.quote?.[0]?.open ?? [];
   const adj = result.indicators?.adjclose?.[0]?.adjclose ?? quote;
 
   const bars: RawBar[] = [];
   for (let i = 0; i < ts.length; i++) {
     const c = adj[i] ?? quote[i];
     if (c == null || !Number.isFinite(c)) continue;
-    bars.push({ ts: ts[i], close: c });
+    // Yahoo's open is not split-adjusted; scale it by the same factor as the adjusted close.
+    const factor = quote[i] ? c / quote[i] : NaN;
+    const o = rawOpen[i];
+    const open = o != null && Number.isFinite(factor) ? o * factor : undefined;
+    bars.push({ ts: ts[i], close: c, open });
   }
   return bars;
 }
@@ -146,15 +153,16 @@ export async function fetchWeekly(
  */
 export async function fetchWeeklyFull(ySym: string, opts: { revalidateSeconds?: number } = {}): Promise<WeekBar[]> {
   const bars = await fetchWindows(ySym, "1wk", opts.revalidateSeconds ?? 60 * 60 * 12);
-  const byWeek = new Map<string, number>();
-  for (const b of bars) byWeek.set(weekKeyIST(b.ts), b.close); // time order: later bar wins
+  const byWeek = new Map<string, RawBar>();
+  for (const b of bars) byWeek.set(weekKeyIST(b.ts), b); // time order: later bar wins
 
   const currentWeek = weekKeyIST(Math.floor(Date.now() / 1000));
   const weeks = [...byWeek.keys()].filter((w) => w !== currentWeek).sort();
   const gaps = weeks.slice(1).map((w, i) => (Date.parse(w) - Date.parse(weeks[i])) / DAY_MS).sort((a, b) => a - b);
   const medianGap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 7;
   if (medianGap > 8) throw new Error(`${ySym}: weekly history is sparse (median gap ${medianGap} days)`);
-  return weeks.map((week) => ({ week, close: byWeek.get(week)! }));
+  // A week's bar opens on its first trading day, so its open is the next working day's open after the prior week's close.
+  return weeks.map((week) => ({ week, close: byWeek.get(week)!.close, open: byWeek.get(week)!.open ?? null }));
 }
 
 /** Weekly history for any Yahoo symbol (e.g. "^NSEI", "^CRSLDX", "LIQUIDBEES.NS"). */

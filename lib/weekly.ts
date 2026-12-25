@@ -14,6 +14,8 @@ export interface WeekBar {
   /** Monday of the week, "YYYY-MM-DD" (Asia/Kolkata). */
   week: string;
   close: number;
+  /** Opening price of the week's first trading day, split-adjusted. Null or absent if unknown. */
+  open?: number | null;
 }
 
 export interface WeeklyMetrics {

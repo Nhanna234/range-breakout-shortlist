@@ -21,13 +21,19 @@ function weeks(n: number): string[] {
   return out;
 }
 
-function panelWith(stocks: Record<string, { close: (number | null)[]; score: (number | null)[] }>, lb: number[], n: number): Panel {
+type Series = { close: (number | null)[]; score: (number | null)[]; open?: (number | null)[] };
+
+/** Panel for tests. Opens default to the closes, so prices do not move between a signal and its execution. */
+function panelWith(stocks: Record<string, Series>, lb: number[], n: number): Panel {
+  const full: Panel["stocks"] = {};
+  for (const [sym, s] of Object.entries(stocks)) full[sym] = { close: s.close, score: s.score, open: s.open ?? s.close };
   return {
     index: "test",
     generatedAt: "",
     weeks: weeks(n),
-    stocks,
+    stocks: full,
     liquidbees: lb,
+    liquidbeesOpen: lb,
     benchmarks: { "Nifty 50": lb.slice() },
   };
 }
@@ -94,15 +100,43 @@ test("costs reduce the ending value and are reported", () => {
   assert.ok(gap > 0.9 * paid.totalCost && gap < 1.5 * paid.totalCost, `gap ${gap} vs cost ${paid.totalCost}`);
 });
 
-test("unfilled slots are parked in LiquidBees", () => {
-  // Two slots, one eligible stock: half in AAA, half in LiquidBees.
+test("with two slots and one candidate, the candidate takes all the cash raised", () => {
+  // Two slots, one eligible stock: the equal split is over the one entrant, so AAA gets all of it.
   const res = runBacktest(panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N), params(false, 2));
-  const park = res.holdings.find((h) => h.symbol === PARK);
   const stock = res.holdings.find((h) => h.symbol === "AAA");
-  assert.ok(park && stock, "both positions held");
-  assert.ok(Math.abs(park!.weight - 0.5) < 0.01, `park weight ${park!.weight}`);
-  assert.ok(Math.abs(stock!.weight - 0.5) < 0.01, `stock weight ${stock!.weight}`);
-  assert.deepEqual(res.nextAction, { kind: "hold" }); // 11 Mar is not a month-end and nothing is below its EMA
+  assert.ok(stock, "AAA held");
+  assert.ok(Math.abs(stock!.weight - 1) < 1e-9, `AAA weight ${stock!.weight}`);
+  assert.equal(res.holdings.find((h) => h.symbol === PARK), undefined);
+  assert.deepEqual(res.nextAction, { kind: "hold" }); // 23 Mar is not a month-end and nothing is below its EMA
+});
+
+test("with no candidate at all, the capital stays in LiquidBees", () => {
+  const res = runBacktest(panelWith({ AAA: { close: flat, score: Array(N).fill(null) } }, flat, N), params(false, 2));
+  const park = res.holdings.find((h) => h.symbol === PARK);
+  assert.ok(park && Math.abs(park.weight - 1) < 1e-9, `park weight ${park?.weight}`);
+  assert.equal(res.holdings.find((h) => h.symbol === "AAA"), undefined);
+});
+
+test("a trade signalled at a week's close executes at the next week's open", () => {
+  // Month-end at 27 Jan: AAA is signalled. It is bought at the open of 3 Feb (week 4), when it opens at 120,
+  // not at its close of 100. Then at 17 Feb (week 6) it closes at 50, below its EMA, so it is sold at the open of
+  // week 7 (40). Nothing replaces it, so the proceeds stay in LiquidBees.
+  const close = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const open = [100, 100, 100, 100, 120, 120, 120, 40, 40, 40, 40, 40];
+  const panel = panelWith(
+    { AAA: { close, open, score: [3, 3, 3, 3, 3, 3, null, null, null, null, null, null] } },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 1));
+  const buy = res.trades.find((t) => t.symbol === "AAA" && t.side === "BUY")!;
+  assert.equal(buy.week, W[4]);
+  assert.ok(Math.abs(buy.value - 100000) < 1e-6);
+  const sell = res.trades.find((t) => t.symbol === "AAA" && t.side === "SELL")!;
+  assert.equal(sell.week, W[7]);
+  assert.ok(Math.abs(sell.value - (100000 / 120) * 40) < 1e-6, `sold ${sell.value}`);
+  // 833.33 shares sold at 40 is 33,333; the rest is LiquidBees at the flat price.
+  assert.ok(Math.abs(res.endValue - (100000 / 120) * 40) < 1, `end ${res.endValue}`);
 });
 
 test("at a month-end the best-scored stocks fill the empty slots, and the rest of the capital stays in LiquidBees", () => {
@@ -229,10 +263,10 @@ test("an exit with no eligible replacement parks the proceeds in LiquidBees", ()
   assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
 });
 
-test("one replacement per exit: with more exits than candidates, the surplus proceeds stay in LiquidBees", () => {
+test("with more exits than candidates, the one entrant takes all the cash raised", () => {
   // Picks = 3. A, B and C are bought at the 27 Jan month-end, each 1/3. In week 6 all three fall below their EMA
-  // and are sold at week 7, when they close at 50. Only D is free to buy, so it takes one exit's proceeds (1/6 of the
-  // capital) and the other two thirds stay in LiquidBees.
+  // and are sold at week 7, when they close at 50. Only D is free to buy, so D takes all the proceeds (half the
+  // capital), and nothing is left in LiquidBees.
   const drop = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
   const gone: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null];
   const panel = panelWith(
@@ -250,10 +284,33 @@ test("one replacement per exit: with more exits than candidates, the surplus pro
   assert.deepEqual(w7.filter((t) => t.side === "SELL").map((t) => t.symbol).sort(), ["AAA", "BBB", "CCC"]);
   const buys = w7.filter((t) => t.side === "BUY");
   assert.deepEqual(buys.map((t) => t.symbol), ["DDD"]);
-  assert.ok(Math.abs(buys[0].value - 100000 / 3 / 2) < 1, `bought ${buys[0].value}`);
-  const park = res.holdings.find((h) => h.symbol === PARK);
-  assert.ok(park && Math.abs(park.value - (100000 / 3) / 2 * 2) < 1, `parked ${park?.value}`);
+  assert.ok(Math.abs(buys[0].value - 50000) < 1, `bought ${buys[0].value}`);
+  assert.equal(res.holdings.find((h) => h.symbol === PARK), undefined);
   assert.ok(Math.abs(res.endValue - 50000) < 1, `end ${res.endValue}`);
+});
+
+test("with two exits and two candidates, the cash raised is split equally between the two entrants", () => {
+  // Picks = 3. A, B and C are bought at 1/3 each. A and B fall to 50 and are sold at week 7, raising 33,333 in total.
+  // D and E are the two free candidates, so each takes 16,667. C is not touched.
+  const drop = [100, 100, 100, 100, 100, 100, 50, 50, 50, 50, 50, 50];
+  const gone: (number | null)[] = [3, 3, 3, 3, 3, 3, null, null, null, null, null, null];
+  const panel = panelWith(
+    {
+      AAA: { close: drop, score: gone },
+      BBB: { close: drop, score: gone.map((s) => (s == null ? null : 2)) },
+      CCC: { close: flat, score: Array(N).fill(1.5) },
+      DDD: { close: flat, score: Array(N).fill(1) },
+      EEE: { close: flat, score: Array(N).fill(0.9) },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, params(false, 3));
+  const d = res.holdings.find((h) => h.symbol === "DDD")!;
+  const e = res.holdings.find((h) => h.symbol === "EEE")!;
+  assert.ok(Math.abs(d.value - 100000 / 3 / 2) < 1, `DDD ${d.value}`);
+  assert.ok(Math.abs(e.value - 100000 / 3 / 2) < 1, `EEE ${e.value}`);
+  assert.ok(Math.abs(res.endValue - (100000 / 3 + 100000 / 3 / 2 * 2)) < 1, `end ${res.endValue}`);
 });
 
 test("a date range that is too short is rejected", () => {

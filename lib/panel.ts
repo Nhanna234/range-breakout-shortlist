@@ -8,6 +8,7 @@ import type { Panel } from "./backtest";
 export interface SymbolSeries {
   weeks: string[];
   close: (number | null)[];
+  open: (number | null)[];
   score: (number | null)[];
 }
 
@@ -44,6 +45,7 @@ export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeri
 
   const weeks: string[] = [];
   const close: (number | null)[] = [];
+  const open: (number | null)[] = [];
   const score: (number | null)[] = [];
   let anyEligible = false;
   for (let w = 0; w < weekly.length; w++) {
@@ -53,10 +55,11 @@ export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeri
     const eligible = onList && closes[w] > ema10[w] && sortino != null;
     weeks.push(weekly[w].week);
     close.push(closes[w]);
+    open.push(weekly[w].open ?? null);
     score.push(eligible ? sortino : null);
     if (eligible) anyEligible = true;
   }
-  return anyEligible ? { weeks, close, score } : null;
+  return anyEligible ? { weeks, close, open, score } : null;
 }
 
 const round = (v: number | null, d: number) => (v == null ? null : Number(v.toFixed(d)));
@@ -86,22 +89,37 @@ export function buildPanel(
     for (const b of bars) out[pos.get(b.week)!] = round(b.close, 2);
     return out;
   };
+  const alignOpen = (bars: WeekBar[]): (number | null)[] => {
+    const out: (number | null)[] = new Array(weeks.length).fill(null);
+    for (const b of bars) out[pos.get(b.week)!] = round(b.open ?? null, 2);
+    return out;
+  };
 
   const stocks: Panel["stocks"] = {};
   for (const sym of included) {
     const s = series.get(sym)!;
     const close: (number | null)[] = new Array(weeks.length).fill(null);
+    const open: (number | null)[] = new Array(weeks.length).fill(null);
     const score: (number | null)[] = new Array(weeks.length).fill(null);
     for (let i = 0; i < s.weeks.length; i++) {
       const p = pos.get(s.weeks[i])!;
       close[p] = round(s.close[i], 2);
+      open[p] = round(s.open[i], 2);
       score[p] = round(s.score[i], 4);
     }
-    stocks[sym] = { close, score };
+    stocks[sym] = { close, open, score };
   }
 
   const benchOut: Record<string, (number | null)[]> = {};
   for (const [name, bars] of Object.entries(benchmarks)) benchOut[name] = align(bars);
 
-  return { index, generatedAt, weeks, stocks, liquidbees: align(liquidbees), benchmarks: benchOut };
+  return {
+    index,
+    generatedAt,
+    weeks,
+    stocks,
+    liquidbees: align(liquidbees),
+    liquidbeesOpen: alignOpen(liquidbees),
+    benchmarks: benchOut,
+  };
 }

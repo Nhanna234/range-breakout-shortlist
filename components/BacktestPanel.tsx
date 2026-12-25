@@ -232,7 +232,7 @@ export default function BacktestPanel() {
             </label>
           </div>
           <div className="text-sm text-gray-700">
-            Weights are never rebalanced · Month-end (last weekly close of each month): sell holdings outside the top {picks} by Sortino, and fill empty slots · Weekly: sell a holding that closes below its 10W EMA, replaced at once · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+            Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings outside the top {picks} by Sortino and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -261,10 +261,11 @@ export default function BacktestPanel() {
           <p><strong>Universe:</strong> the stocks in the selected index, using today&apos;s constituent list.</p>
           <p><strong>Eligibility each week:</strong> the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week) <em>and</em> its last completed weekly close is above its 10-week EMA.</p>
           <p><strong>Ranking:</strong> eligible stocks are sorted by the annualised 52-week Sortino ratio, with a risk-free rate of 6.5% a year.</p>
-          <p><strong>Monthly check:</strong> at the last weekly close of each calendar month, any held stock that is outside the top {picks} eligible stocks by Sortino (or has no Sortino that week) is sold. Empty slots are then filled from the highest-ranked stocks not held, each up to {(100 / picks).toFixed(0)}% of the portfolio, paid from LiquidBees. Unfilled slots stay in LiquidBees.</p>
-          <p><strong>Weekly exit and replacement:</strong> every week, a held stock whose weekly close is below its 10-week EMA is sold. Its proceeds buy the highest-ranked eligible stock that is not already held. If there is none, the cash is parked in LiquidBees.</p>
+          <p><strong>Monthly check:</strong> at the last weekly close of each calendar month, any held stock that is outside the top {picks} eligible stocks by Sortino (or has no Sortino that week) is sold. Empty slots are then filled from the highest-ranked stocks not held.</p>
+          <p><strong>Weekly exit and replacement:</strong> every week, a held stock whose weekly close is below its 10-week EMA is sold. The highest-ranked eligible stock not already held is bought to replace it. Mid-month buys happen only in this replacement step.</p>
+          <p><strong>Cash distribution:</strong> all cash raised in a step (the sale proceeds, plus any cash already in LiquidBees) is split equally among the new entrants. With one candidate for several sales, that one stock takes all the cash, so the position size is not capped. If there is no candidate, the cash stays in LiquidBees.</p>
           <p><strong>Weights:</strong> holdings are not resized. A stock that rises keeps its larger weight until it is sold, and no other holding is trimmed to restore equal weights.</p>
-          <p><strong>Timing:</strong> the signal is taken at the close of week <em>t</em>. Trades are made at the close of week <em>t+1</em>.</p>
+          <p><strong>Timing:</strong> the signal is taken at the weekly close of week <em>t</em>, using only information up to that close. The trade is made at the opening price of week <em>t+1</em>, the first trading day after the signal.</p>
           <p><strong>Costs:</strong> STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those charges, and the ₹15.34 DP charge per stock sold. Brokerage on delivery is zero. Check these rates against Zerodha&apos;s charges page.</p>
           <p><strong>Benchmarks:</strong> Nifty 50 and Nifty 500 price indices (dividends excluded), bought and held from the start date.</p>
           <p className="rounded border border-amber-300 bg-amber-50 p-3">
@@ -302,16 +303,18 @@ export default function BacktestPanel() {
               <div>
                 <h2 className="font-semibold">Next trade (from the close of {r.weeks[r.weeks.length - 1]})</h2>
                 <p className="text-sm text-gray-700">
-                  {r.nextAction.kind === "hold" && `No trade: no holding is below its 10-week EMA, and no holding is outside the top ${picks} by Sortino (checked at month-ends only).`}
+                  {r.nextAction.kind === "hold" && `No trade: no holding is below its 10-week EMA, and no holding is outside the top ${picks} by Sortino (checked at month-ends only). Trades would be made at the next week's open.`}
                   {r.nextAction.kind === "trade" && [
                     r.nextAction.exits.length > 0 &&
                       `Sell ${r.nextAction.exits.join(", ")} (below its 10-week EMA, or outside the top ${picks} by Sortino at a month-end).`,
                     r.nextAction.replacements.length > 0 &&
-                      `Buy ${r.nextAction.replacements.join(", ")} with the proceeds.`,
+                      `Buy ${r.nextAction.replacements.join(", ")}.`,
                     r.nextAction.fills.length > 0 &&
-                      `Fill ${r.nextAction.fills.length} empty slot${r.nextAction.fills.length > 1 ? "s" : ""} with ${r.nextAction.fills.join(", ")}, from LiquidBees, up to ${(100 / picks).toFixed(0)}% each.`,
+                      `Fill ${r.nextAction.fills.length} empty slot${r.nextAction.fills.length > 1 ? "s" : ""} with ${r.nextAction.fills.join(", ")}.`,
                     r.nextAction.replacements.length === 0 && r.nextAction.fills.length === 0 &&
                       "Nothing to buy: no eligible stock is free.",
+                    (r.nextAction.replacements.length > 0 || r.nextAction.fills.length > 0) &&
+                      "All cash raised, including any in LiquidBees, is split equally among the new entrants. Trades happen at the next week's open.",
                   ].filter(Boolean).join(" ")}
                 </p>
                 <SortableTable rows={r.nextPicks} columns={PICK_COLUMNS} rowKey={(p) => p.symbol} defaultSort={{ key: "score", dir: "desc" }} />
