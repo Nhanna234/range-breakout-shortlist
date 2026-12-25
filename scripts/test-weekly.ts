@@ -1,6 +1,6 @@
 // Tests for the weekly checks (10W EMA and 52W Sortino). Run with: npm test
 import assert from "node:assert/strict";
-import { weeklyMetrics, sortinoRatio, SORTINO_CAP, RISK_FREE_WEEKLY, type WeekBar } from "../lib/weekly";
+import { weeklyMetrics, sortinoRatio, SORTINO_CAP, RISK_FREE_WEEKLY, adjustBreaks, type WeekBar } from "../lib/weekly";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -18,6 +18,37 @@ function closesFromReturns(returns: number[]): number[] {
   const out = [100];
   for (const r of returns) out.push(out[out.length - 1] * (1 + r));
   return out;
+}
+
+test("a 60x one-week jump is treated as an unadjusted split: older bars are rescaled, the series is continuous", () => {
+  const raw = [0.5, 0.51, 0.5, 30, 30.6, 31];
+  const { bars, breaks } = adjustBreaks(bars_(raw));
+  assert.deepEqual(breaks, ["w3"]);
+  assert.ok(Math.abs(bars[2].close - 30) < 1e-9);
+  assert.equal(bars[3].close, 30);
+  assert.equal(bars[5].close, 31);
+});
+
+test("a one-week spike that reverses next week is corrected and leaves the older history unchanged", () => {
+  const raw = [100, 101, 1000, 102, 103];
+  const { bars, breaks } = adjustBreaks(bars_(raw));
+  assert.deepEqual(breaks, ["w2", "w3"]);
+  // The spike week comes back to the level of its neighbours (about 102, not 1000). The older bars move by the
+  // ratio between the two neighbours, so they stay within about 2% of their original values.
+  assert.ok(Math.abs(bars[2].close - 102) < 0.5);
+  assert.ok(Math.abs(bars[0].close / 100 - 1) < 0.02);
+  assert.equal(bars[4].close, 103);
+});
+
+test("ordinary weekly moves below the factors are not treated as breaks", () => {
+  const raw = [100, 150, 60, 170, 80];
+  const { bars, breaks } = adjustBreaks(bars_(raw));
+  assert.deepEqual(breaks, []);
+  assert.equal(bars[1].close, 150);
+});
+
+function bars_(closes: number[]): WeekBar[] {
+  return closes.map((close, i) => ({ week: `w${i}`, close }));
 }
 
 test("rising series: latest close is above the 10W EMA", () => {

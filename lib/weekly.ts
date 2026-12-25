@@ -79,3 +79,50 @@ export function weeklyMetrics(bars: WeekBar[]): WeeklyMetrics {
     sortino: sortinoRatio(closes),
   };
 }
+
+/**
+ * A one-week move this large is not a market move for an NSE stock (a 20% daily band compounds to about 2.5x in
+ * five sessions). It is an unadjusted split, bonus or demerger in the history. Either direction counts.
+ */
+export const BREAK_UP_FACTOR = 3;
+export const BREAK_DOWN_FACTOR = 0.3;
+
+export interface BreakAdjusted {
+  bars: WeekBar[];
+  /** Weeks at which a break was found, oldest first. Each one rescaled all bars before it. */
+  breaks: string[];
+}
+
+/**
+ * Puts a series on one price scale. At each break, every bar before it is multiplied by the break factor, so the
+ * series is continuous there. A one-week spike that reverses the next week is handled the same way: the two breaks
+ * cancel for the older history, and the spike week itself comes back to the right level.
+ * Bars with no close are skipped when comparing, so a gap does not hide a break.
+ */
+export function adjustBreaks(weekly: WeekBar[]): BreakAdjusted {
+  const bars: WeekBar[] = weekly.map((b) => ({ ...b }));
+  const breaks: string[] = [];
+  let last = -1;
+  for (let i = 0; i < bars.length; i++) {
+    const c = bars[i].close;
+    if (c == null || !(c > 0)) continue;
+    if (last >= 0) {
+      const prev = bars[last].close;
+      const r = c / prev;
+      if (r >= BREAK_UP_FACTOR || r <= BREAK_DOWN_FACTOR) {
+        // Scale the older bars by the break factor so the series is continuous at week i.
+        const f = r;
+        for (let k = 0; k <= last; k++) {
+          const b = bars[k];
+          b.close *= f;
+          if (b.open != null) b.open *= f;
+          if (b.high != null) b.high *= f;
+          if (b.low != null) b.low *= f;
+        }
+        breaks.push(bars[i].week);
+      }
+    }
+    last = i;
+  }
+  return { bars, breaks };
+}

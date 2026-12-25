@@ -7,7 +7,7 @@
 //   eligible          1 if the stock is on the monthly shortlist and its close is above the 10W EMA (a holding's rank universe)
 //   reversal          1 if the week is a reversal candle at the 10W EMA on the monthly shortlist (see lib/signals.ts)
 import { DEFAULT_PARAMS, ema, evaluateShortlist, type MonthBar } from "./engine";
-import { sortinoAt, WEEKLY_EMA_SPAN, type WeekBar } from "./weekly";
+import { adjustBreaks, sortinoAt, WEEKLY_EMA_SPAN, type WeekBar } from "./weekly";
 import { low52Ratio, reversalFlag, rsiSeries } from "./signals";
 import type { Panel } from "./backtest";
 
@@ -44,9 +44,11 @@ function latestMonthBefore(months: string[], month: string): number {
  * since such a stock can never be bought and is left out of the panel.
  * Throws if the weekly bars have no high and low (the panel cannot be built without them).
  */
-export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeries | null {
-  if (weekly.length === 0 || monthly.length === 0) return null;
-  if (weekly.some((w) => w.high == null || w.low == null)) throw new Error("weekly high and low are missing");
+export function symbolSeries(rawWeekly: WeekBar[], monthly: MonthBar[]): SymbolSeries | null {
+  if (rawWeekly.length === 0 || monthly.length === 0) return null;
+  if (rawWeekly.some((w) => w.high == null || w.low == null)) throw new Error("weekly high and low are missing");
+  // Unadjusted corporate actions in the history would look like 3x-plus overnight moves. Put the series on one scale first.
+  const weekly = adjustBreaks(rawWeekly).bars;
 
   const onListByMonth: boolean[] = [];
   evaluateShortlist(monthly, DEFAULT_PARAMS, onListByMonth);
