@@ -1,0 +1,40 @@
+name: Backtest data
+
+# Rebuilds the weekly backtest panels (data/backtests/*.json) from full Yahoo history.
+# It is slow (about two requests per stock), so it runs weekly and on demand, not daily.
+on:
+  schedule:
+    - cron: "0 6 * * 6"   # Saturdays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build backtest panels
+        run: npm run build-backtest
+
+      - name: Commit changed panels
+        run: |
+          git config user.name "snapshot-bot"
+          git config user.email "snapshot-bot@users.noreply.github.com"
+          git add data/backtests
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Backtest data $(date -u +%Y-%m-%d)"
+            git push
+          fi
