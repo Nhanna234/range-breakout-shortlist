@@ -52,7 +52,12 @@ async function fetchChart(
     // Next's data cache option; ignored by plain Node (the snapshot script).
     next: { revalidate: revalidateSeconds },
   } as RequestInit;
-  const res = await fetch(url, init);
+  // Retry rate limits and server errors a few times with a growing pause.
+  let res = await fetch(url, init);
+  for (let attempt = 1; attempt <= 3 && (res.status === 429 || res.status >= 500); attempt++) {
+    await new Promise((r) => setTimeout(r, 1500 * attempt));
+    res = await fetch(url, init);
+  }
   if (!res.ok) throw new Error(`Yahoo HTTP ${res.status} for ${ySym}`);
   const json = (await res.json()) as any;
   const result = json?.chart?.result?.[0];

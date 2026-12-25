@@ -59,10 +59,16 @@ async function main() {
 
   const series = new Map<string, SymbolSeries>();
   let failed = 0;
+  const reasons = new Map<string, number>();
   for (const [symbol, s, err] of results) {
-    if (err) failed++;
+    if (err) {
+      failed++;
+      const key = err.replace(/\b[A-Z0-9&-]+\.NS\b/g, "<sym>").slice(0, 120);
+      reasons.set(key, (reasons.get(key) ?? 0) + 1);
+    }
     if (s) series.set(symbol, s);
   }
+  for (const [reason, n] of [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 8)) console.log(`  ${n} x ${reason}`);
   console.log(`Done in ${Math.round((Date.now() - started) / 1000)}s: ${series.size} with eligible weeks, ${failed} failed to load`);
   if (failed > unique.length / 2) {
     throw new Error(`${failed} of ${unique.length} symbols failed; not overwriting backtest data`);
