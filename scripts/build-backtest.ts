@@ -21,7 +21,10 @@ function assertMonthly(bars: MonthBar[]): void {
   });
   const gaps = idx.slice(1).map((v, i) => v - idx[i]).sort((a, b) => a - b);
   const median = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 1;
-  if (median !== 1) throw new Error(`monthly history is sparse (median gap ${median} months)`);
+  if (median !== 1) {
+    const sample = bars.slice(0, 6).map((b) => b.month).join(",");
+    throw new Error(`monthly history is not monthly (median gap ${median}; ${bars.length} bars; first: ${sample})`);
+  }
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
