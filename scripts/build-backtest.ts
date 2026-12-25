@@ -6,11 +6,23 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fetchMonthly, fetchWeekly, fetchWeeklyYahoo } from "../lib/yahoo";
+import { fetchMonthly, fetchWeeklyFull, nseToYahoo } from "../lib/yahoo";
 import { buildPanel, symbolSeries, type SymbolSeries } from "../lib/panel";
 import { mapLimit } from "../lib/shortlist";
 import { slugOf } from "../lib/shortlist";
 import type { WeekBar } from "../lib/weekly";
+import type { MonthBar } from "../lib/engine";
+
+/** Throws if the monthly history has gaps: the shortlist needs one bar per month. */
+function assertMonthly(bars: MonthBar[]): void {
+  const idx = bars.map((b) => {
+    const [y, m] = b.month.split("-").map(Number);
+    return y * 12 + m;
+  });
+  const gaps = idx.slice(1).map((v, i) => v - idx[i]).sort((a, b) => a - b);
+  const median = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 1;
+  if (median !== 1) throw new Error(`monthly history is sparse (median gap ${median} months)`);
+}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const universes = JSON.parse(readFileSync(join(root, "data", "universes.json"), "utf8")) as Record<string, unknown>;
@@ -35,9 +47,10 @@ async function main() {
   const results = await mapLimit(unique, 8, async (symbol): Promise<[string, SymbolSeries | null, string | null]> => {
     try {
       const [weekly, monthly] = await Promise.all([
-        fetchWeekly(symbol, { range: "max" }),
+        fetchWeeklyFull(nseToYahoo(symbol)),
         fetchMonthly(symbol),
       ]);
+      assertMonthly(monthly);
       return [symbol, symbolSeries(weekly, monthly), null];
     } catch (e) {
       return [symbol, null, (e as Error).message];
@@ -55,10 +68,10 @@ async function main() {
     throw new Error(`${failed} of ${unique.length} symbols failed; not overwriting backtest data`);
   }
 
-  const liquidbees: WeekBar[] = await fetchWeeklyYahoo(PARK_SYMBOL, { range: "max" });
+  const liquidbees: WeekBar[] = await fetchWeeklyFull(PARK_SYMBOL);
   const benchmarks: Record<string, WeekBar[]> = {};
   for (const [name, ySym] of Object.entries(BENCHMARKS)) {
-    benchmarks[name] = await fetchWeeklyYahoo(ySym, { range: "max" });
+    benchmarks[name] = await fetchWeeklyFull(ySym);
   }
 
   const generatedAt = new Date().toISOString();

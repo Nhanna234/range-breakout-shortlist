@@ -40,12 +40,13 @@ interface RawBar {
 async function fetchChart(
   ySym: string,
   interval: "1mo" | "1wk",
-  range: string,
+  win: string | { period1: number; period2: number },
   revalidateSeconds: number,
 ): Promise<RawBar[]> {
+  const span = typeof win === "string" ? `range=${win}` : `period1=${win.period1}&period2=${win.period2}`;
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}` +
-    `?interval=${interval}&range=${range}&includeAdjustedClose=true`;
+    `?interval=${interval}&${span}&includeAdjustedClose=true`;
   const init = {
     headers: { "User-Agent": UA, Accept: "application/json" },
     // Next's data cache option; ignored by plain Node (the snapshot script).
@@ -96,6 +97,40 @@ export async function fetchWeekly(
   opts: { revalidateSeconds?: number; range?: string } = {},
 ): Promise<WeekBar[]> {
   return fetchWeeklyYahoo(nseToYahoo(symbol), opts);
+}
+
+/**
+ * Full weekly history, requested in five-year windows and merged by week. A single
+ * interval=1wk&range=max request comes back sparse for older history (about one bar a month),
+ * which breaks the 10-week EMA and the weekly rebalance, so the backtest uses this instead.
+ * Throws if the merged series is still not weekly.
+ */
+export async function fetchWeeklyFull(ySym: string, opts: { revalidateSeconds?: number } = {}): Promise<WeekBar[]> {
+  const WINDOW_YEARS = 5;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const endYear = new Date().getUTCFullYear() + 1;
+  const byWeek = new Map<string, number>();
+  let lastError: unknown = null;
+  for (let y = 1990; y <= endYear; y += WINDOW_YEARS) {
+    const period1 = Math.floor(Date.UTC(y, 0, 1) / 1000);
+    const period2 = Math.min(nowSec, Math.floor(Date.UTC(y + WINDOW_YEARS, 0, 1) / 1000));
+    if (period2 <= period1) break;
+    try {
+      const bars = await fetchChart(ySym, "1wk", { period1, period2 }, opts.revalidateSeconds ?? 60 * 60 * 12);
+      for (const b of bars) byWeek.set(weekKeyIST(b.ts), b.close);
+    } catch (e) {
+      // A window before the listing has no data; that is expected, so remember the error and go on.
+      lastError = e;
+    }
+  }
+  if (byWeek.size === 0) throw lastError ?? new Error(`no weekly data for ${ySym}`);
+
+  const currentWeek = weekKeyIST(nowSec);
+  const weeks = [...byWeek.keys()].filter((w) => w !== currentWeek).sort();
+  const gaps = weeks.slice(1).map((w, i) => (Date.parse(w) - Date.parse(weeks[i])) / DAY_MS).sort((a, b) => a - b);
+  const medianGap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 7;
+  if (medianGap > 8) throw new Error(`${ySym}: weekly history is sparse (median gap ${medianGap} days)`);
+  return weeks.map((week) => ({ week, close: byWeek.get(week)! }));
 }
 
 /** Weekly history for any Yahoo symbol (e.g. "^NSEI", "^CRSLDX", "LIQUIDBEES.NS"). */
