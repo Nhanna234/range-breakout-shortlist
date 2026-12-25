@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { INDEX_NAMES } from "@/lib/universes";
 import SortableTable, { type Column } from "@/components/SortableTable";
 import { runBacktest, PARK, type BacktestResult, type Metrics, type Panel, type Trade, type Holding } from "@/lib/backtest";
@@ -139,6 +139,8 @@ export default function BacktestPanel() {
     setLoading(true);
     setPanel(null);
     setPanelError(null);
+    setResult(null);
+    setRunError(null);
     fetch(`/api/backtest?index=${encodeURIComponent(index)}`)
       .then((r) => r.json())
       .then((j) => {
@@ -158,14 +160,24 @@ export default function BacktestPanel() {
     setStart((s) => (s < first ? first : s > last ? first : s));
   }, [panel]);
 
-  const result = useMemo<{ value: BacktestResult | null; error: string | null }>(() => {
-    if (!panel || !start || !end) return { value: null, error: null };
+  // Results are computed only when the user clicks Run, using the settings at that moment.
+  const [result, setResult] = useState<BacktestResult | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [ranAt, setRanAt] = useState<string | null>(null);
+
+  function run() {
+    if (!panel) return;
     try {
-      return { value: runBacktest(panel, { start, end, capital, picks, costs }), error: null };
+      const r = runBacktest(panel, { start, end, capital, picks, costs });
+      setResult(r);
+      setRunError(null);
+      setRanAt(new Date().toLocaleTimeString("en-IN"));
+      setSub("results");
     } catch (e) {
-      return { value: null, error: (e as Error).message };
+      setResult(null);
+      setRunError((e as Error).message);
     }
-  }, [panel, start, end, capital, picks, costs]);
+  }
 
   const tabBtn = (t: SubTab, label: string) => (
     <button
@@ -177,7 +189,7 @@ export default function BacktestPanel() {
     </button>
   );
 
-  const r = result.value;
+  const r = result;
 
   return (
     <section className="mt-4">
@@ -222,9 +234,20 @@ export default function BacktestPanel() {
           <div className="text-sm text-gray-700">
             Rebalance: weekly · Weighting: equal · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={run}
+              disabled={!panel || loading}
+              className="rounded bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:bg-gray-300"
+            >
+              Run backtest
+            </button>
+            {ranAt && <span className="text-sm text-gray-600">Last run at {ranAt}</span>}
+          </div>
           {loading && <p className="text-sm text-gray-600">Loading {index} data…</p>}
           {panelError && <p className="text-sm text-red-600">{panelError}</p>}
-          {result.error && <p className="text-sm text-red-600">{result.error}</p>}
+          {runError && <p className="text-sm text-red-600">{runError}</p>}
           {panel && (
             <p className="text-sm text-gray-600">
               Data: {panel.weeks[0]} to {panel.weeks[panel.weeks.length - 1]} · {Object.keys(panel.stocks).length} stocks with eligible weeks · built {new Date(panel.generatedAt).toLocaleString("en-IN")}
@@ -251,7 +274,7 @@ export default function BacktestPanel() {
 
       {sub === "results" && (
         <div className="mt-4 space-y-6">
-          {!r && <p className="text-sm text-gray-600">{result.error ? "Fix the settings to see results." : "Load the data first."}</p>}
+          {!r && <p className="text-sm text-gray-600">No results yet. Set the options in Settings and click Run backtest.</p>}
           {r && (
             <>
               <p className="text-sm text-gray-700">
@@ -266,7 +289,7 @@ export default function BacktestPanel() {
 
       {sub === "holdings" && (
         <div className="mt-4 space-y-6">
-          {!r && <p className="text-sm text-gray-600">{result.error ?? "Load the data first."}</p>}
+          {!r && <p className="text-sm text-gray-600">No results yet. Click Run backtest in Settings.</p>}
           {r && (
             <>
               <div>
@@ -288,7 +311,7 @@ export default function BacktestPanel() {
 
       {sub === "trades" && (
         <div className="mt-4">
-          {!r && <p className="text-sm text-gray-600">{result.error ?? "Load the data first."}</p>}
+          {!r && <p className="text-sm text-gray-600">No results yet. Click Run backtest in Settings.</p>}
           {r && (r.trades.length === 0
             ? <p className="text-sm text-gray-600">No trades in this period.</p>
             : <SortableTable rows={r.trades} columns={TRADE_COLUMNS} rowKey={(t) => `${t.week}|${t.symbol}|${t.side}|${t.value.toFixed(2)}`} defaultSort={{ key: "week", dir: "desc" }} />
