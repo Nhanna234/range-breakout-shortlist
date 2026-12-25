@@ -79,18 +79,63 @@ async function fetchChart(
 }
 
 /**
- * Full monthly history. The month that is still in progress is dropped,
- * so only completed months are used.
+ * Raw bars for the whole listed history, requested in five-year windows from 1990 onward.
+ * A single range=max request is not reliable: Yahoo returns some series at a finer or coarser
+ * step than asked, so the caller must reduce the bars to one per period.
+ * Bars come back in time order. A window with no data (before the listing) is skipped.
+ */
+async function fetchWindows(ySym: string, interval: "1mo" | "1wk", revalidateSeconds: number): Promise<RawBar[]> {
+  const WINDOW_YEARS = 5;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const endYear = new Date().getUTCFullYear() + 1;
+  const bars: RawBar[] = [];
+  let lastError: unknown = null;
+  for (let y = 1990; y <= endYear; y += WINDOW_YEARS) {
+    const period1 = Math.floor(Date.UTC(y, 0, 1) / 1000);
+    const period2 = Math.min(nowSec, Math.floor(Date.UTC(y + WINDOW_YEARS, 0, 1) / 1000));
+    if (period2 <= period1) break;
+    try {
+      bars.push(...(await fetchChart(ySym, interval, { period1, period2 }, revalidateSeconds)));
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  if (bars.length === 0) throw lastError ?? new Error(`no ${interval} data for ${ySym}`);
+  return bars;
+}
+
+/** Reduce bars to one per month (the last bar of each month) and drop the month still in progress. */
+function toMonthBars(bars: RawBar[]): MonthBar[] {
+  const currentMonth = monthKeyIST(Math.floor(Date.now() / 1000));
+  const byMonth = new Map<string, number>();
+  for (const b of bars) byMonth.set(monthKeyIST(b.ts), b.close); // time order: later bar wins
+  return [...byMonth.keys()]
+    .filter((m) => m !== currentMonth)
+    .sort()
+    .map((month) => ({ month, close: byMonth.get(month)! }));
+}
+
+/**
+ * Monthly history for the live shortlist: one request, one bar per month, in-progress month dropped.
  */
 export async function fetchMonthly(
   symbol: string,
   opts: { revalidateSeconds?: number } = {},
 ): Promise<MonthBar[]> {
   const bars = await fetchChart(nseToYahoo(symbol), "1mo", "max", opts.revalidateSeconds ?? 60 * 60 * 12);
-  const currentMonth = monthKeyIST(Math.floor(Date.now() / 1000));
-  return bars
-    .map((b) => ({ month: monthKeyIST(b.ts), close: b.close }))
-    .filter((b) => b.month !== currentMonth);
+  return toMonthBars(bars);
+}
+
+/**
+ * Full monthly history for the backtest build, requested in five-year windows (about eight requests
+ * per stock). Use this where the whole history matters; the live path uses fetchMonthly.
+ */
+export async function fetchMonthlyFull(
+  symbol: string,
+  opts: { revalidateSeconds?: number } = {},
+): Promise<MonthBar[]> {
+  const bars = await fetchWindows(nseToYahoo(symbol), "1mo", opts.revalidateSeconds ?? 60 * 60 * 12);
+  return toMonthBars(bars);
 }
 
 /**
@@ -111,26 +156,11 @@ export async function fetchWeekly(
  * Throws if the merged series is still not weekly.
  */
 export async function fetchWeeklyFull(ySym: string, opts: { revalidateSeconds?: number } = {}): Promise<WeekBar[]> {
-  const WINDOW_YEARS = 5;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const endYear = new Date().getUTCFullYear() + 1;
+  const bars = await fetchWindows(ySym, "1wk", opts.revalidateSeconds ?? 60 * 60 * 12);
   const byWeek = new Map<string, number>();
-  let lastError: unknown = null;
-  for (let y = 1990; y <= endYear; y += WINDOW_YEARS) {
-    const period1 = Math.floor(Date.UTC(y, 0, 1) / 1000);
-    const period2 = Math.min(nowSec, Math.floor(Date.UTC(y + WINDOW_YEARS, 0, 1) / 1000));
-    if (period2 <= period1) break;
-    try {
-      const bars = await fetchChart(ySym, "1wk", { period1, period2 }, opts.revalidateSeconds ?? 60 * 60 * 12);
-      for (const b of bars) byWeek.set(weekKeyIST(b.ts), b.close);
-    } catch (e) {
-      // A window before the listing has no data; that is expected, so remember the error and go on.
-      lastError = e;
-    }
-  }
-  if (byWeek.size === 0) throw lastError ?? new Error(`no weekly data for ${ySym}`);
+  for (const b of bars) byWeek.set(weekKeyIST(b.ts), b.close); // time order: later bar wins
 
-  const currentWeek = weekKeyIST(nowSec);
+  const currentWeek = weekKeyIST(Math.floor(Date.now() / 1000));
   const weeks = [...byWeek.keys()].filter((w) => w !== currentWeek).sort();
   const gaps = weeks.slice(1).map((w, i) => (Date.parse(w) - Date.parse(weeks[i])) / DAY_MS).sort((a, b) => a - b);
   const medianGap = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 7;
