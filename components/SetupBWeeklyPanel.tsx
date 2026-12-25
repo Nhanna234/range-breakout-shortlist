@@ -157,6 +157,7 @@ export default function SetupBWeeklyPanel() {
   const [cashYieldPct, setCashYieldPct] = useState(SETUP_B_DEFAULTS.cashYield * 100);
   const [minAllocPct, setMinAllocPct] = useState(SETUP_B_DEFAULTS.minAllocFrac * 100);
   const [requireTemplate, setRequireTemplate] = useState(SETUP_B_DEFAULTS.requireTemplate);
+  const [maxLots, setMaxLots] = useState(SETUP_B_DEFAULTS.maxLotsPerStock);
   const [result, setResult] = useState<SetupBBacktestResult | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [ranAt, setRanAt] = useState<string | null>(null);
@@ -202,6 +203,7 @@ export default function SetupBWeeklyPanel() {
         cashYield: cashYieldPct / 100,
         minAllocFrac: minAllocPct / 100,
         requireTemplate,
+        maxLotsPerStock: maxLots,
       });
       setResult(r);
       setRanAt(new Date().toLocaleTimeString("en-IN"));
@@ -271,6 +273,10 @@ export default function SetupBWeeklyPanel() {
               Only stocks passing Minervini&apos;s weekly trend template
             </label>
             <label className="text-sm">
+              Max buys per stock (incl. first)
+              <input type="number" step={1} min={1} max={10} className="ml-2 w-20 rounded border px-2 py-1" value={maxLots} onChange={(e) => setMaxLots(Number(e.target.value))} />
+            </label>
+            <label className="text-sm">
               Minimum buy (% of target)
               <input type="number" step={5} min={0} max={100} className="ml-2 w-20 rounded border px-2 py-1" value={minAllocPct} onChange={(e) => setMinAllocPct(Number(e.target.value))} />
             </label>
@@ -301,6 +307,7 @@ export default function SetupBWeeklyPanel() {
           <p><strong>Exit:</strong> a held stock whose weekly close is below its 10-week EMA is sold. The 1.7x extension exit from the monthly Setup B is not used.</p>
           <p><strong>Timing:</strong> decisions use the weekly close. Trades execute at the next week&apos;s opening price.</p>
           <p><strong>Sizing:</strong> the slot count is fixed (default 10). Target = total equity at the close divided by the slot count. Each buy = min(target, cash divided by the number of buys). If that allocation is below the minimum share of target, no buys happen that week. Positions are not resized after entry.</p>
+          <p><strong>Add-ons:</strong> a stock already held can be bought again on a new signal, up to the &quot;max buys per stock&quot; setting (default 3, counting the first buy). Each add-on is sized like a new buy and uses one of the slots, so the slot limit counts buys. The 10-week EMA exit sells all of a stock&apos;s buys together.</p>
           <p><strong>Costs:</strong> the cost per side is taken from quantity on buys and from proceeds on sells. No slippage and no whole-share rounding, matching the monthly Setup B engine.</p>
           <p><strong>Cash:</strong> unused cash earns the cash yield, compounded weekly.</p>
           <p><strong>Not included yet:</strong> the median daily turnover floor (₹1 crore) and the volume switches. The Yahoo data would need daily volume to compute them.</p>

@@ -5,10 +5,12 @@
 //   - Entry: the signal rules in lib/setup-b-weekly.ts. Candidates are ranked by close / 52-week low, highest first,
 //     and fill the free slots from the top.
 //   - Exit: a weekly close below the 10-week EMA. Sold at the next open.
-//   - Sizing: 10 equal slots. Target = total equity at the close / slots. Each buy = min(target, cash / number of buys).
+//   - Sizing: 10 equal slots, one slot per lot. Target = total equity at the close / slots. Each buy = min(target, cash / number of buys).
 //     No buys that week if that allocation is below 20% of target. Positions are never resized after entry.
 //   - Costs: 1% per side, taken from quantity on buys and from proceeds on sells.
 //   - Unused cash earns 6% a year.
+//   - Add-ons: a stock already held can be bought again on a new signal, up to maxLotsPerStock lots in total. Each add-on
+//     is sized like a new buy and uses one slot. The 10-week EMA exit sells all of the stock's lots.
 //   - Universe: every stock in the index panel. No monthly shortlist step.
 //   - No slippage and no whole-share rounding, matching the monthly Setup B engine.
 import type { Panel, Metrics, Trade, Position } from "./backtest";
@@ -35,6 +37,8 @@ export interface SetupBParams {
   minAllocFrac: number;
   /** Only stocks that pass Minervini's weekly trend template in that week can be bought. */
   requireTemplate: boolean;
+  /** Most buys (lots) that one stock can have open at once, counting the first buy. Each lot uses one slot. */
+  maxLotsPerStock: number;
 }
 
 export const SETUP_B_DEFAULTS: SetupBParams = {
@@ -46,7 +50,17 @@ export const SETUP_B_DEFAULTS: SetupBParams = {
   cashYield: 0.06,
   minAllocFrac: 0.2,
   requireTemplate: true,
+  maxLotsPerStock: 3,
 };
+
+/** One buy of a stock. A stock can hold several lots, one per buy. */
+interface Lot {
+  units: number;
+  entryWeek: string;
+  entryPrice: number;
+  invested: number;
+  entryReason: string;
+}
 
 export interface SetupBHolding {
   symbol: string;
@@ -195,7 +209,12 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
   const cashFactor = Math.pow(1 + params.cashYield, 1 / 52);
   const buyCost = params.cost;
   let cash = params.capital;
-  const held = new Map<string, { units: number; entryWeek: string; entryPrice: number; invested: number; entryReason: string }>();
+  const held = new Map<string, Lot[]>();
+  const lotCount = (lots: Map<string, Lot[]> = held) => {
+    let n = 0;
+    for (const l of lots.values()) n += l.length;
+    return n;
+  };
   const lastPrice = new Map<string, number>();
 
   let pendingSells: string[] = [];
@@ -222,37 +241,42 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
     // 1. Cash earns its yield over the week, then the orders decided at the last close execute at this open.
     if (p > startIdx) cash *= cashFactor;
 
+    // Sells: every lot of a stock that closed below its EMA.
     for (const sym of pendingSells) {
-      const h = held.get(sym);
+      const lots = held.get(sym);
       const px = tradePx(panel.stocks[sym], p);
-      if (!h || px == null) continue; // no price this week: keep the holding
-      const value = h.units * px;
-      const cost = value * buyCost;
-      const proceeds = value - cost;
-      cash += proceeds;
-      totalCost += cost;
-      trades.push({ week, symbol: sym, side: "SELL", price: px, shares: h.units, value, cost, reason: "Closed below 10W EMA" });
-      positions.push({
-        symbol: sym,
-        status: "closed",
-        entryWeek: h.entryWeek,
-        entryPrice: h.entryPrice,
-        units: h.units,
-        invested: h.invested,
-        entryReason: h.entryReason,
-        exitWeek: week,
-        exitPrice: px,
-        exitReason: "Closed below 10W EMA",
-        daysHeld: daysBetween(h.entryWeek, week),
-        proceeds,
-        pnl: proceeds - h.invested,
-        returnPct: (proceeds - h.invested) / h.invested,
-      });
+      if (!lots || px == null) continue; // no price this week: keep the holding
+      for (const h of lots) {
+        const value = h.units * px;
+        const cost = value * buyCost;
+        const proceeds = value - cost;
+        cash += proceeds;
+        totalCost += cost;
+        trades.push({ week, symbol: sym, side: "SELL", price: px, shares: h.units, value, cost, reason: "Closed below 10W EMA" });
+        positions.push({
+          symbol: sym,
+          status: "closed",
+          entryWeek: h.entryWeek,
+          entryPrice: h.entryPrice,
+          units: h.units,
+          invested: h.invested,
+          entryReason: h.entryReason,
+          exitWeek: week,
+          exitPrice: px,
+          exitReason: "Closed below 10W EMA",
+          daysHeld: daysBetween(h.entryWeek, week),
+          proceeds,
+          pnl: proceeds - h.invested,
+          returnPct: (proceeds - h.invested) / h.invested,
+        });
+      }
       held.delete(sym);
     }
 
     // Buys: sized at execution from the cash on hand, against the target set at the last close.
-    const executable = pendingBuys.filter((c) => !held.has(c.symbol) && tradePx(panel.stocks[c.symbol], p) != null);
+    const executable = pendingBuys.filter(
+      (c) => (held.get(c.symbol)?.length ?? 0) < params.maxLotsPerStock && tradePx(panel.stocks[c.symbol], p) != null,
+    );
     if (executable.length > 0 && pendingTarget > 0) {
       const alloc = Math.min(pendingTarget, cash / executable.length);
       if (alloc >= params.minAllocFrac * pendingTarget && alloc > 0) {
@@ -262,18 +286,23 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
           const cost = alloc * buyCost;
           cash -= alloc;
           totalCost += cost;
-          held.set(c.symbol, { units, entryWeek: week, entryPrice: px, invested: alloc, entryReason: `Setup B weekly signal (k=${c.pullbackWeeks ?? "?"})` });
-          trades.push({ week, symbol: c.symbol, side: "BUY", price: px, shares: units, value: units * px, cost, reason: "Setup B weekly signal" });
+          const lots = held.get(c.symbol) ?? [];
+          const lotNo = lots.length + 1;
+          const reason = lotNo === 1 ? "Setup B weekly signal" : `Add-on ${lotNo - 1}`;
+          lots.push({ units, entryWeek: week, entryPrice: px, invested: alloc, entryReason: `${reason} (k=${c.pullbackWeeks ?? "?"})` });
+          held.set(c.symbol, lots);
+          trades.push({ week, symbol: c.symbol, side: "BUY", price: px, shares: units, value: units * px, cost, reason });
         }
       }
     }
 
     // 2. Value the portfolio at this close.
     let value = cash;
-    for (const [sym, h] of held) {
+    for (const [sym, lots] of held) {
       const c = closePx(sym, p);
       if (c != null) lastPrice.set(sym, c);
-      value += h.units * (lastPrice.get(sym) ?? h.entryPrice);
+      const price = lastPrice.get(sym);
+      for (const h of lots) value += h.units * (price ?? h.entryPrice);
     }
     equity.push(value);
 
@@ -285,9 +314,14 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
       const c = closePx(sym, p);
       if (ev && ema != null && c != null && c < ema) sells.push(sym);
     }
+    const sellSet = new Set(sells);
+    const lotsSold = sells.reduce((n, sym) => n + (held.get(sym)?.length ?? 0), 0);
+    const lotsAfterSells = lotCount() - lotsSold;
+
     const candidates: SetupBPick[] = [];
     for (const sym of syms) {
-      if (held.has(sym)) continue;
+      if (sellSet.has(sym)) continue;
+      if ((held.get(sym)?.length ?? 0) >= params.maxLotsPerStock) continue;
       if (params.requireTemplate && !templateAt(preps.get(sym)!, p)) continue;
       const ev = evalAt(preps.get(sym)!, p);
       if (!ev || !ev.signal) continue;
@@ -301,7 +335,7 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
       });
     }
     candidates.sort((a, b) => b.closeOver52Low - a.closeOver52Low || a.symbol.localeCompare(b.symbol));
-    const freeSlots = Math.max(0, params.slots - (held.size - sells.length));
+    const freeSlots = Math.max(0, params.slots - lotsAfterSells);
     const picks = candidates.slice(0, freeSlots);
 
     pendingSells = sells;
@@ -311,32 +345,38 @@ export function runSetupBBacktest(panel: Panel, params: SetupBParams): SetupBBac
     nextPicks = picks;
   }
 
-  // Positions still open at the end date, marked at the last close and net of the cost to sell.
+  // Lots still open at the end date, marked at the last close and net of the cost to sell.
   const endWeek = weeks[endIdx];
   let endValue = cash;
   const holdings: SetupBHolding[] = [];
-  for (const [sym, h] of held) {
-    const price = lastPrice.get(sym) ?? h.entryPrice;
-    const v = h.units * price;
-    endValue += v;
-    holdings.push({ symbol: sym, units: h.units, price, value: v, weight: 0 });
-    const proceeds = v * (1 - buyCost);
-    positions.push({
-      symbol: sym,
-      status: "open",
-      entryWeek: h.entryWeek,
-      entryPrice: h.entryPrice,
-      units: h.units,
-      invested: h.invested,
-      entryReason: h.entryReason,
-      exitWeek: endWeek,
-      exitPrice: price,
-      exitReason: "Open at end date",
-      daysHeld: daysBetween(h.entryWeek, endWeek),
-      proceeds,
-      pnl: proceeds - h.invested,
-      returnPct: (proceeds - h.invested) / h.invested,
-    });
+  for (const [sym, lots] of held) {
+    const price = lastPrice.get(sym) ?? lots[0].entryPrice;
+    let units = 0;
+    let value = 0;
+    for (const h of lots) {
+      const v = h.units * price;
+      units += h.units;
+      value += v;
+      const proceeds = v * (1 - buyCost);
+      positions.push({
+        symbol: sym,
+        status: "open",
+        entryWeek: h.entryWeek,
+        entryPrice: h.entryPrice,
+        units: h.units,
+        invested: h.invested,
+        entryReason: h.entryReason,
+        exitWeek: endWeek,
+        exitPrice: price,
+        exitReason: "Open at end date",
+        daysHeld: daysBetween(h.entryWeek, endWeek),
+        proceeds,
+        pnl: proceeds - h.invested,
+        returnPct: (proceeds - h.invested) / h.invested,
+      });
+    }
+    endValue += value;
+    holdings.push({ symbol: sym, units, price, value, weight: 0 });
   }
   for (const h of holdings) h.weight = endValue > 0 ? h.value / endValue : 0;
 

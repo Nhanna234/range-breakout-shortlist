@@ -182,4 +182,56 @@ test("with the template required, a signal is bought only in weeks the template 
   assert.equal(withT.trades.filter((t) => t.side === "BUY").length, flags[SIGNAL] ? 1 : 0);
 });
 
+/** Repeating pattern: up weeks then down weeks. Up-week lows touch the EMA, so the signal rules repeat. */
+function repeating(): Panel {
+  const build = (phase: number) => {
+    const period = 10;
+    const close: number[] = [];
+    let c = 100;
+    for (let i = 0; i < N; i++) {
+      const k = (i + phase) % period;
+      const prev = c;
+      c = k < 8 ? prev * 1.05 : prev * 0.99;
+      close.push(c);
+    }
+    const E = emaFromFirstClose(close, 10);
+    const open: number[] = [];
+    const high: number[] = [];
+    const low: number[] = [];
+    for (let i = 0; i < N; i++) {
+      const k = (i + phase) % period;
+      const prev = i ? close[i - 1] : close[0];
+      open.push(prev);
+      high.push(Math.max(close[i], prev) * 1.002);
+      low.push(k < 8 ? Math.min(E[i], close[i] * 0.999) : close[i] * 0.995);
+    }
+    return { close, open, high, low };
+  };
+  const stocks: Panel["stocks"] = {};
+  for (let s = 0; s < 3; s++) {
+    const b = build(s * 3);
+    stocks[`S${s}`] = { ...b, sortino: nulls(), rsi: nulls(), ratio: nulls(), eligible: nulls(), reversal: nulls() };
+  }
+  return { index: "test", generatedAt: "", weeks, stocks, liquidbees: nulls(), benchmarks: {} };
+}
+
+test("with a cap of 1, a stock is never bought twice", () => {
+  const r = runSetupBBacktest(repeating(), params({ requireTemplate: false, maxLotsPerStock: 1 }));
+  const buys = r.trades.filter((t) => t.side === "BUY");
+  assert.ok(buys.length > 0, "the pattern produces signals");
+  assert.equal(buys.filter((t) => t.reason.startsWith("Add-on")).length, 0);
+  assert.equal(new Set(buys.map((t) => t.symbol)).size, buys.length);
+});
+
+test("with a cap of 3, a held stock can be added to on a new signal, but never beyond 3 buys", () => {
+  const r = runSetupBBacktest(repeating(), params({ requireTemplate: false, maxLotsPerStock: 3 }));
+  const buys = r.trades.filter((t) => t.side === "BUY");
+  const addOns = buys.filter((t) => t.reason.startsWith("Add-on"));
+  assert.ok(addOns.length > 0, "an add-on buy happens");
+  const perStock: Record<string, number> = {};
+  for (const b of buys) perStock[b.symbol] = (perStock[b.symbol] ?? 0) + 1;
+  assert.ok(Math.max(...Object.values(perStock)) <= 3);
+  assert.equal(Math.max(...Object.values(perStock)), 3, "the cap is reached");
+});
+
 console.log(`\n${passed} weekly Setup B backtest tests passed`);
