@@ -61,6 +61,8 @@ export interface BacktestParams {
   minSortino: number;
   /** A stock needs a weekly RSI(14) strictly above this to be bought. */
   minRsi: number;
+  /** Slippage per trade as a fraction of the open: buys fill this much above it, sells this much below. 0.005 = 0.5%. */
+  slippage: number;
 }
 
 export interface Metrics {
@@ -309,13 +311,15 @@ function sellInFull(
   i: number,
   week: string,
   costsOn: boolean,
+  slip: number,
   trades: Trade[],
   reasonOf: (sym: string) => string,
 ): void {
   for (const sym of syms) {
     const held = port.shares[sym] ?? 0;
-    const p = tradePrice(panel, sym, i);
-    if (held <= 0 || p == null) continue;
+    const open = tradePrice(panel, sym, i);
+    if (held <= 0 || open == null) continue;
+    const p = open * (1 - slip);
     const value = held * p;
     const cost = costsOn ? sellCost(value) : 0;
     port.shares[sym] = 0;
@@ -333,11 +337,13 @@ function buyOne(
   i: number,
   week: string,
   costsOn: boolean,
+  slip: number,
   trades: Trade[],
   reason: string,
 ): void {
-  const p = tradePrice(panel, sym, i);
-  if (p == null || budget <= 1) return;
+  const open = tradePrice(panel, sym, i);
+  if (open == null || budget <= 1) return;
+  const p = open * (1 + slip);
   const shares = wholeSharesFor(budget, p, costsOn);
   if (shares < 1) return;
   const v = shares * p;
@@ -357,8 +363,9 @@ function wholeSharesFor(budget: number, price: number, costsOn: boolean): number
 }
 
 /** Any cash left over goes into LiquidBees (at its opening price). */
-function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, trades: Trade[], reason: string): void {
-  const parkPrice = tradePrice(panel, PARK, i);
+function parkCash(panel: Panel, port: Portfolio, i: number, week: string, costsOn: boolean, slip: number, trades: Trade[], reason: string): void {
+  const open = tradePrice(panel, PARK, i);
+  const parkPrice = open == null ? null : open * (1 + slip);
   if (parkPrice != null && port.cash > 1) {
     const shares = wholeSharesFor(port.cash, parkPrice, costsOn);
     if (shares < 1) return;
@@ -384,9 +391,10 @@ function executeTrade(
   i: number,
   week: string,
   costsOn: boolean,
+  slip: number,
 ): Trade[] {
   const trades: Trade[] = [];
-  sellInFull(panel, port, action.exits, i, week, costsOn, trades, (sym) => action.exitReasons[sym] ?? "Sold");
+  sellInFull(panel, port, action.exits, i, week, costsOn, slip, trades, (sym) => action.exitReasons[sym] ?? "Sold");
 
   // Pair each replacement with the exit it replaces (by position) before dropping any stock without a price.
   const entrants = [
@@ -394,19 +402,19 @@ function executeTrade(
     ...action.fills.map((symbol) => ({ symbol, reason: "Fills an empty slot" })),
   ].filter((e) => tradePrice(panel, e.symbol, i) != null);
   if (entrants.length > 0) {
-    sellInFull(panel, port, [PARK], i, week, costsOn, trades, () => "Parked cash redeployed into new entrants");
+    sellInFull(panel, port, [PARK], i, week, costsOn, slip, trades, () => "Parked cash redeployed into new entrants");
     const each = port.cash / entrants.length;
-    for (const e of entrants) buyOne(panel, port, e.symbol, each, i, week, costsOn, trades, e.reason);
+    for (const e of entrants) buyOne(panel, port, e.symbol, each, i, week, costsOn, slip, trades, e.reason);
   }
 
-  parkCash(panel, port, i, week, costsOn, trades, "Unused cash parked in LiquidBees");
+  parkCash(panel, port, i, week, costsOn, slip, trades, "Unused cash parked in LiquidBees");
   return trades;
 }
 
 /** Carry out a planned action at week i (opening prices of week i). */
-function execute(panel: Panel, port: Portfolio, action: Action, i: number, week: string, costsOn: boolean): Trade[] {
+function execute(panel: Panel, port: Portfolio, action: Action, i: number, week: string, costsOn: boolean, slip: number): Trade[] {
   if (action.kind === "hold") return [];
-  return executeTrade(panel, port, action, i, week, costsOn);
+  return executeTrade(panel, port, action, i, week, costsOn, slip);
 }
 
 /**
@@ -420,6 +428,7 @@ function buildPositions(
   holdings: Holding[],
   endWeek: string,
   costsOn: boolean,
+  slip: number,
 ): Position[] {
   type Open = { entry: Trade; units: number; invested: number };
   const open = new Map<string, Open>();
@@ -468,7 +477,8 @@ function buildPositions(
   const stillOpen: Position[] = [];
   for (const [sym, o] of open) {
     const h = holdings.find((x) => x.symbol === sym);
-    const price = h?.price ?? o.entry.price;
+    // Marked at its close, less the slippage a sale would pay.
+    const price = (h?.price ?? o.entry.price) * (1 - slip);
     const value = o.units * price;
     const notionalSell = costsOn ? sellCost(value) : 0;
     stillOpen.push(toPosition(o, { week: endWeek, price, reason: "Still held at the end date (marked at its close)" }, value - notionalSell, "open"));
@@ -556,12 +566,12 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   const equity: number[] = [];
 
   // Week i0: the capital goes into LiquidBees at the opening price, until the first month-end fill.
-  parkCash(panel, port, i0, weeks[i0], params.costs, trades, "Starting capital parked in LiquidBees");
+  parkCash(panel, port, i0, weeks[i0], params.costs, params.slippage, trades, "Starting capital parked in LiquidBees");
   equity.push(markValue(panel, port, i0));
   let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0), filters);
 
   for (let i = i0 + 1; i <= iN; i++) {
-    trades.push(...execute(panel, port, pending, i, weeks[i], params.costs));
+    trades.push(...execute(panel, port, pending, i, weeks[i], params.costs, params.slippage));
     equity.push(markValue(panel, port, i));
     if (i < iN) pending = planAt(panel, port, emas, i, params.picks, isMonthEnd(weeks, i), filters);
   }
@@ -605,7 +615,7 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
     benchmarks,
     metrics: { strategy: computeMetrics(equity), benchmarks: benchMetrics },
     trades,
-    positions: buildPositions(panel, trades, holdings, weeks[iN], params.costs),
+    positions: buildPositions(panel, trades, holdings, weeks[iN], params.costs, params.slippage),
     totalCost: trades.reduce((s, t) => s + t.cost, 0),
     holdings,
     cash: port.cash,

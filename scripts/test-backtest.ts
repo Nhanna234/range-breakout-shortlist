@@ -64,8 +64,21 @@ const params = (costs: boolean, picks = 1) => ({
   costs,
   minSortino: 0,
   minRsi: 0,
+  slippage: 0,
 });
 const flat = Array(N).fill(100);
+
+test("slippage: buys fill 0.5% above the open, the trade and position log carry that price, and the end value falls", () => {
+  const panel = panelWith({ AAA: { close: flat, score: Array(N).fill(1) } }, flat, N);
+  const res = runBacktest(panel, { ...params(false), slippage: 0.005 });
+  const buy = res.trades.find((t) => t.symbol === "AAA" && t.side === "BUY");
+  assert.ok(buy, "AAA was bought");
+  assert.ok(Math.abs(buy!.price - 100.5) < 1e-9, `buy price ${buy!.price}`);
+  const pos = res.positions.find((p) => p.symbol === "AAA");
+  assert.ok(pos && Math.abs(pos.entryPrice - 100.5) < 1e-9, "position log shows the slipped entry price");
+  const free = runBacktest(panel, { ...params(false), slippage: 0 });
+  assert.ok(res.endValue < free.endValue, "slippage lowers the end value");
+});
 
 test("buy and sell costs match hand calculation", () => {
   // Buy 1 lakh: STT 100 + stamp 15 + (exchange 2.97 + SEBI 1.00) x 1.18 GST = 118.62

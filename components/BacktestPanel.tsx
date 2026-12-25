@@ -166,6 +166,7 @@ export default function BacktestPanel() {
   const [costs, setCosts] = useState(true);
   const [minSortino, setMinSortino] = useState(2);
   const [minRsi, setMinRsi] = useState(50);
+  const [slippagePct, setSlippagePct] = useState(0.5);
 
   useEffect(() => {
     setLoading(true);
@@ -200,7 +201,7 @@ export default function BacktestPanel() {
   function run() {
     if (!panel) return;
     try {
-      const r = runBacktest(panel, { start, end, capital, picks, costs, minSortino, minRsi });
+      const r = runBacktest(panel, { start, end, capital, picks, costs, minSortino, minRsi, slippage: slippagePct / 100 });
       setResult(r);
       setRunError(null);
       setRanAt(new Date().toLocaleTimeString("en-IN"));
@@ -268,12 +269,16 @@ export default function BacktestPanel() {
               <input type="number" step={1} min={0} max={100} className="ml-2 w-20 rounded border px-2 py-1" value={minRsi} onChange={(e) => setMinRsi(Number(e.target.value))} />
             </label>
             <label className="text-sm">
+              Slippage per trade (%)
+              <input type="number" step={0.1} min={0} max={5} className="ml-2 w-20 rounded border px-2 py-1" value={slippagePct} onChange={(e) => setSlippagePct(Number(e.target.value))} />
+            </label>
+            <label className="text-sm">
               <input type="checkbox" className="mr-1" checked={costs} onChange={(e) => setCosts(e.target.checked)} />
               Include Zerodha-style transaction costs
             </label>
           </div>
           <div className="text-sm text-gray-700">
-            Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings outside the top {picks} by close / 52W low (holdable list) and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+            Slippage: {slippagePct}% per trade (buys above the open, sells below it) · Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings outside the top {picks} by close / 52W low (holdable list) and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -301,6 +306,7 @@ export default function BacktestPanel() {
         <div className="mt-4 max-w-3xl space-y-3 text-sm">
           <p><strong>Universe:</strong> the stocks in the selected index, using today&apos;s constituent list.</p>
           <p><strong>Reversal candle (entry signal):</strong> in the week, the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week), its weekly close is above its 10-week EMA, its weekly low is between 5% below and 2% above the 10-week EMA, and its close is in the top 25% of the week&apos;s range (the close is more than 0.75 of the way from the low to the high).</p>
+          <p><strong>Slippage:</strong> every buy fills {slippagePct}% above the week's opening price and every sell fills {slippagePct}% below it. Set it to 0 to ignore slippage. Open positions are marked at their close, less the slippage a sale would pay. This is an assumption, not a measured cost.</p>
           <p><strong>Filters:</strong> a reversal candle is a buy only if the 52-week Sortino ratio (risk-free rate 6.5% a year) is above {minSortino} and the weekly RSI(14) is above {minRsi}. Both thresholds are set in Settings.</p>
           <p><strong>Ranking:</strong> the candidates that pass every filter are sorted by close divided by the lowest weekly low of the previous 52 weeks, highest first. The top {picks} are the stocks the portfolio can hold.</p>
           <p><strong>Holdable list:</strong> the stocks that may be held are on the monthly shortlist, have a close above their 10-week EMA, have a 52-week Sortino above {minSortino} and an RSI above {minRsi}. A reversal candle is not needed to keep a holding. This list is ranked by close divided by the 52-week low.</p>
