@@ -65,6 +65,7 @@ const params = (costs: boolean, picks = 1) => ({
   minSortino: 0,
   minRsi: 0,
   slippage: 0,
+  trimToSlot: false,
 });
 const flat = Array(N).fill(100);
 
@@ -78,6 +79,27 @@ test("slippage: buys fill 0.5% above the open, the trade and position log carry 
   assert.ok(pos && Math.abs(pos.entryPrice - 100.5) < 1e-9, "position log shows the slipped entry price");
   const free = runBacktest(panel, { ...params(false), slippage: 0 });
   assert.ok(res.endValue < free.endValue, "slippage lowers the end value");
+});
+
+test("month-end trim: a holding far above one slot is cut back to the slot, and the trimmed piece is in the position log", () => {
+  // Two stocks, picks = 2. A rises 15% a week, B is flat. Each month-end, A is trimmed to half the portfolio value.
+  const A = Array.from({ length: N }, (_, i) => 100 * Math.pow(1.15, i));
+  const panel = panelWith(
+    { A: { close: A, score: Array(N).fill(1) }, B: { close: flat, score: Array(N).fill(1) } },
+    flat,
+    N,
+  );
+  const off = runBacktest(panel, { ...params(false, 2), trimToSlot: false });
+  assert.equal(off.trades.filter((t) => t.reason === "Trimmed to one slot at month-end").length, 0);
+
+  const on = runBacktest(panel, { ...params(false, 2), trimToSlot: true });
+  const trims = on.trades.filter((t) => t.reason === "Trimmed to one slot at month-end");
+  assert.ok(trims.length > 0, "a trim happened at a month-end");
+  assert.ok(trims.every((t) => t.symbol === "A" && t.side === "SELL"), "only the oversized holding is trimmed");
+  const trimmed = on.positions.filter((p) => p.exitReason === "Trimmed to one slot at month-end");
+  assert.ok(trimmed.length === trims.length, "each trim appears as a closed row in the position log");
+  // A trim sells some of the holding, never all of it, so A is still held after the trim.
+  assert.ok(on.holdings.some((h) => h.symbol === "A" && h.shares > 0), "A is still held after the trim");
 });
 
 test("buy and sell costs match hand calculation", () => {

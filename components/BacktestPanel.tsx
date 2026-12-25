@@ -167,6 +167,7 @@ export default function BacktestPanel() {
   const [minSortino, setMinSortino] = useState(2);
   const [minRsi, setMinRsi] = useState(50);
   const [slippagePct, setSlippagePct] = useState(0.5);
+  const [trimToSlot, setTrimToSlot] = useState(true);
 
   useEffect(() => {
     setLoading(true);
@@ -201,7 +202,7 @@ export default function BacktestPanel() {
   function run() {
     if (!panel) return;
     try {
-      const r = runBacktest(panel, { start, end, capital, picks, costs, minSortino, minRsi, slippage: slippagePct / 100 });
+      const r = runBacktest(panel, { start, end, capital, picks, costs, minSortino, minRsi, slippage: slippagePct / 100, trimToSlot });
       setResult(r);
       setRunError(null);
       setRanAt(new Date().toLocaleTimeString("en-IN"));
@@ -269,6 +270,10 @@ export default function BacktestPanel() {
               <input type="number" step={1} min={0} max={100} className="ml-2 w-20 rounded border px-2 py-1" value={minRsi} onChange={(e) => setMinRsi(Number(e.target.value))} />
             </label>
             <label className="text-sm">
+              <input type="checkbox" className="mr-1" checked={trimToSlot} onChange={(e) => setTrimToSlot(e.target.checked)} />
+              Trim holdings to one slot at each month-end
+            </label>
+            <label className="text-sm">
               Slippage per trade (%)
               <input type="number" step={0.1} min={0} max={5} className="ml-2 w-20 rounded border px-2 py-1" value={slippagePct} onChange={(e) => setSlippagePct(Number(e.target.value))} />
             </label>
@@ -278,7 +283,7 @@ export default function BacktestPanel() {
             </label>
           </div>
           <div className="text-sm text-gray-700">
-            Slippage: {slippagePct}% per trade (buys above the open, sells below it) · Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings outside the top {picks} by close / 52W low (holdable list) and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+            Slippage: {slippagePct}% per trade (buys above the open, sells below it) · Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are not rebalanced, except that the month-end trim (when on) cuts a holding above one slot back to the slot · Month-end: sell holdings outside the top {picks} by close / 52W low (holdable list) and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -310,6 +315,7 @@ export default function BacktestPanel() {
           <p><strong>Filters:</strong> a reversal candle is a buy only if the 52-week Sortino ratio (risk-free rate 6.5% a year) is above {minSortino} and the weekly RSI(14) is above {minRsi}. Both thresholds are set in Settings.</p>
           <p><strong>Ranking:</strong> the candidates that pass every filter are sorted by close divided by the lowest weekly low of the previous 52 weeks, highest first. The top {picks} are the stocks the portfolio can hold.</p>
           <p><strong>Holdable list:</strong> the stocks that may be held are on the monthly shortlist, have a close above their 10-week EMA, have a 52-week Sortino above {minSortino} and an RSI above {minRsi}. A reversal candle is not needed to keep a holding. This list is ranked by close divided by the 52-week low.</p>
+          <p><strong>Month-end trim:</strong> when the setting is on, the slot is the portfolio value (holdings, cash and LiquidBees at their closes) divided by {picks}. Any holding above one slot is cut back to the slot at the next week's open, and each month-end entrant is capped at one slot. Cash left over is parked in LiquidBees until the next trade. Between month-ends a replacement can still be larger than one slot.</p>
           <p><strong>Month-end check:</strong> at the last weekly close of each calendar month, any held stock outside the top {picks} of the holdable list is sold. This includes a holding whose Sortino has fallen to {minSortino} or below. Empty slots are then filled from the top-ranked entry candidates not held.</p>
           <p><strong>Weekly exit and replacement:</strong> every week, a held stock whose weekly close is below its 10-week EMA is sold. The top-ranked candidate not already held is bought to replace it. Mid-month buys happen only in this replacement step.</p>
           <p><strong>Cash distribution:</strong> all cash raised in a step (the sale proceeds, plus any cash already in LiquidBees) is split equally among the new entrants. With one candidate for several sales, that one stock takes all the cash, so the position size is not capped. If there is no candidate, the cash stays in LiquidBees.</p>
@@ -357,6 +363,8 @@ export default function BacktestPanel() {
                   {r.nextAction.kind === "trade" && [
                     r.nextAction.exits.length > 0 &&
                       `Sell ${r.nextAction.exits.join(", ")} (below its 10-week EMA, or outside the top ${picks} of the holdable list at a month-end).`,
+                    (r.nextAction.trims?.length ?? 0) > 0 &&
+                      `Trim ${r.nextAction.trims!.map((t) => `${t.symbol} by ${t.shares} shares`).join(", ")} to one slot.`,
                     r.nextAction.replacements.length > 0 &&
                       `Buy ${r.nextAction.replacements.join(", ")}.`,
                     r.nextAction.fills.length > 0 &&
@@ -364,7 +372,9 @@ export default function BacktestPanel() {
                     r.nextAction.replacements.length === 0 && r.nextAction.fills.length === 0 &&
                       "Nothing to buy: no eligible stock is free.",
                     (r.nextAction.replacements.length > 0 || r.nextAction.fills.length > 0) &&
-                      "All cash raised, including any in LiquidBees, is split equally among the new entrants. Trades happen at the next week's open.",
+                      (r.nextAction.entrantCap !== undefined
+                        ? `All cash raised, including any in LiquidBees, is split equally among the new entrants, each capped at one slot (${inr(r.nextAction.entrantCap)}). Cash left over is parked in LiquidBees. Trades happen at the next week's open.`
+                        : "All cash raised, including any in LiquidBees, is split equally among the new entrants. Trades happen at the next week's open."),
                   ].filter(Boolean).join(" ")}
                 </p>
                 <SortableTable rows={r.nextPicks} columns={PICK_COLUMNS} rowKey={(p) => p.symbol} defaultSort={{ key: "ratio", dir: "desc" }} />

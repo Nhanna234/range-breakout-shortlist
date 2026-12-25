@@ -63,6 +63,11 @@ export interface BacktestParams {
   minRsi: number;
   /** Slippage per trade as a fraction of the open: buys fill this much above it, sells this much below. 0.005 = 0.5%. */
   slippage: number;
+  /**
+   * At each month-end, trim any holding above one slot (portfolio value / picks) back to the slot, and cap each
+   * month-end entrant at one slot. Cash left over is parked in LiquidBees until the next trade.
+   */
+  trimToSlot: boolean;
 }
 
 export interface Metrics {
@@ -138,7 +143,17 @@ export interface Candidate {
  * cash raised equally.
  */
 export type Action =
-  | { kind: "trade"; exits: string[]; exitReasons: Record<string, string>; replacements: string[]; fills: string[] }
+  | {
+      kind: "trade";
+      exits: string[];
+      exitReasons: Record<string, string>;
+      replacements: string[];
+      fills: string[];
+      /** Month-end trims: shares to sell from holdings above one slot. Only present when there are any. */
+      trims?: { symbol: string; shares: number }[];
+      /** Month-end cap on what each entrant may take, in rupees. Only present at a month-end with trimming on. */
+      entrantCap?: number;
+    }
   | { kind: "hold" };
 
 export interface BacktestResult {
@@ -264,6 +279,7 @@ export function planAt(
   picks: number,
   monthEnd: boolean,
   f: { minSortino: number; minRsi: number },
+  trimToSlot = false,
 ): Action {
   const ranked = candidatesAt(panel, i, f);
   const topHoldable = new Set(holdableAt(panel, i, f).slice(0, picks).map((c) => c.symbol));
@@ -293,14 +309,67 @@ export function planAt(
     .filter((c) => !heldSet.has(c.symbol))
     .slice(0, slots)
     .map((c) => c.symbol);
-  if (exits.length === 0 && candidates.length === 0) return { kind: "hold" };
+  // Month-end trim: size every kept holding to one slot at the signal close. The slot is the portfolio value
+  // (holdings and LiquidBees at their closes, including the cash that the exits will raise) divided by `picks`.
+  let trims: { symbol: string; shares: number }[] = [];
+  let entrantCap: number | undefined;
+  if (monthEnd && trimToSlot) {
+    const exitSet = new Set(exits);
+    // LiquidBees is priced from the panel's LiquidBees series, not from the stock table.
+    const priceAt = (sym: string) => (sym === PARK ? panel.liquidbees[i] ?? null : panel.stocks[sym]?.close[i] ?? null);
+    let value = port.cash;
+    for (const [sym, n] of Object.entries(port.shares)) {
+      if (n <= 0) continue;
+      const c = priceAt(sym);
+      if (c != null) value += n * c;
+    }
+    const slot = value / picks;
+    entrantCap = slot;
+    for (const sym of held) {
+      if (sym === PARK || exitSet.has(sym)) continue;
+      const c = priceAt(sym);
+      if (c == null || c <= 0) continue;
+      const target = Math.floor(slot / c + 1e-9);
+      const excess = port.shares[sym] - target;
+      if (excess > 0) trims.push({ symbol: sym, shares: excess });
+    }
+  }
+
+  if (exits.length === 0 && candidates.length === 0 && trims.length === 0) return { kind: "hold" };
   return {
     kind: "trade",
     exits,
     exitReasons,
     replacements: candidates.slice(0, exits.length),
     fills: candidates.slice(exits.length),
+    ...(trims.length > 0 ? { trims } : {}),
+    ...(entrantCap !== undefined ? { entrantCap } : {}),
   };
+}
+
+/** Sell `shares` of one holding (not all of it) at week i's opening price, less slippage. Proceeds go to cash. */
+function sellSome(
+  panel: Panel,
+  port: Portfolio,
+  sym: string,
+  shares: number,
+  i: number,
+  week: string,
+  costsOn: boolean,
+  slip: number,
+  trades: Trade[],
+  reason: string,
+): void {
+  const held = port.shares[sym] ?? 0;
+  const open = tradePrice(panel, sym, i);
+  const n = Math.min(shares, held);
+  if (n <= 0 || open == null) return;
+  const p = open * (1 - slip);
+  const value = n * p;
+  const cost = costsOn ? sellCost(value) : 0;
+  port.shares[sym] = held - n;
+  port.cash += value - cost;
+  trades.push({ week, symbol: sym, side: "SELL", price: p, shares: n, value, cost, reason });
 }
 
 /** Sell every share of the given stocks at week i's opening price. Proceeds go to cash. */
@@ -394,6 +463,9 @@ function executeTrade(
   slip: number,
 ): Trade[] {
   const trades: Trade[] = [];
+  for (const t of action.trims ?? []) {
+    sellSome(panel, port, t.symbol, t.shares, i, week, costsOn, slip, trades, "Trimmed to one slot at month-end");
+  }
   sellInFull(panel, port, action.exits, i, week, costsOn, slip, trades, (sym) => action.exitReasons[sym] ?? "Sold");
 
   // Pair each replacement with the exit it replaces (by position) before dropping any stock without a price.
@@ -403,7 +475,8 @@ function executeTrade(
   ].filter((e) => tradePrice(panel, e.symbol, i) != null);
   if (entrants.length > 0) {
     sellInFull(panel, port, [PARK], i, week, costsOn, slip, trades, () => "Parked cash redeployed into new entrants");
-    const each = port.cash / entrants.length;
+    const equal = port.cash / entrants.length;
+    const each = action.entrantCap === undefined ? equal : Math.min(equal, action.entrantCap);
     for (const e of entrants) buyOne(panel, port, e.symbol, each, i, week, costsOn, slip, trades, e.reason);
   }
 
@@ -467,6 +540,15 @@ function buildPositions(
     } else {
       const o = open.get(t.symbol);
       if (!o) continue;
+      if (t.shares < o.units) {
+        // A trim: close only the shares sold, with their share of the cost. The rest stays open.
+        const part = (o.invested * t.shares) / o.units;
+        const piece: Open = { entry: o.entry, units: t.shares, invested: part };
+        closed.push(toPosition(piece, { week: t.week, price: t.price, reason: t.reason }, t.value - t.cost, "closed"));
+        o.units -= t.shares;
+        o.invested -= part;
+        continue;
+      }
       open.delete(t.symbol);
       closed.push(
         toPosition(o, { week: t.week, price: t.price, reason: t.reason }, t.value - t.cost, "closed"),
@@ -568,12 +650,12 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   // Week i0: the capital goes into LiquidBees at the opening price, until the first month-end fill.
   parkCash(panel, port, i0, weeks[i0], params.costs, params.slippage, trades, "Starting capital parked in LiquidBees");
   equity.push(markValue(panel, port, i0));
-  let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0), filters);
+  let pending = planAt(panel, port, emas, i0, params.picks, isMonthEnd(weeks, i0), filters, params.trimToSlot);
 
   for (let i = i0 + 1; i <= iN; i++) {
     trades.push(...execute(panel, port, pending, i, weeks[i], params.costs, params.slippage));
     equity.push(markValue(panel, port, i));
-    if (i < iN) pending = planAt(panel, port, emas, i, params.picks, isMonthEnd(weeks, i), filters);
+    if (i < iN) pending = planAt(panel, port, emas, i, params.picks, isMonthEnd(weeks, i), filters, params.trimToSlot);
   }
 
   const endValue = equity[equity.length - 1];
@@ -593,7 +675,7 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   }
   holdings.sort((a, b) => b.value - a.value);
 
-  const nextAction = planAt(panel, port, emas, iN, params.picks, isMonthEnd(weeks, iN), filters);
+  const nextAction = planAt(panel, port, emas, iN, params.picks, isMonthEnd(weeks, iN), filters, params.trimToSlot);
   const nextBuys: { symbol: string; role: "replacement" | "fill" }[] =
     nextAction.kind === "hold"
       ? []
