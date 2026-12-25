@@ -78,12 +78,14 @@ export function evaluateSetupBWeekly(
   candles: Candle[],
   i: number,
   cfg: SetupBWeeklyConfig = SETUP_B_WEEKLY,
+  precomputed?: { closes: number[]; ema: number[] },
 ): SetupBWeeklyEval | null {
   const need = Math.max(cfg.highLookback, cfg.lowLookback, cfg.slopeWindow + 1);
   if (i < need || i >= candles.length) return null;
 
-  const closes = candles.map((c) => c.close);
-  const E = emaFromFirstClose(closes, cfg.emaSpan);
+  // The backtest passes the closes and EMA once per stock, so the whole series is not rebuilt for every week.
+  const closes = precomputed?.closes ?? candles.map((c) => c.close);
+  const E = precomputed?.ema ?? emaFromFirstClose(closes, cfg.emaSpan);
   const c = candles[i];
 
   // Recent high: highest close of the highLookback weeks before the signal week.

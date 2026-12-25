@@ -5,6 +5,7 @@ import { INDEX_NAMES } from "@/lib/universes";
 import SortableTable, { type Column } from "@/components/SortableTable";
 import { SORTINO_CAP } from "@/lib/weekly";
 import BacktestPanel from "@/components/BacktestPanel";
+import SetupBWeeklyPanel from "@/components/SetupBWeeklyPanel";
 
 type Row = {
   symbol: string;
@@ -52,7 +53,7 @@ type WeeklyResponse = {
   error?: string;
 };
 
-type Tab = "monthly" | "weekly" | "backtest";
+type Tab = "monthly" | "weekly" | "backtest" | "setupb";
 
 const fmt = (v: number | null | undefined, d = 2) =>
   v == null || !Number.isFinite(v) ? "—" : v.toLocaleString("en-IN", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -232,7 +233,7 @@ export default function Page() {
         Exit = monthly close below the 12M EMA. Drop = monthly close below the level.
       </p>
 
-      {tab !== "backtest" && (
+      {tab !== "backtest" && tab !== "setupb" && (
       <div className="mt-4 flex flex-wrap items-end gap-4">
         <label className="text-sm">
           Index
@@ -277,9 +278,11 @@ export default function Page() {
         {tabButton("monthly", "Monthly shortlist")}
         {tabButton("weekly", "Weekly: above 10W EMA")}
         {tabButton("backtest", "Backtest")}
+        {tabButton("setupb", "Setup B weekly backtest")}
       </div>
 
       {tab === "backtest" && <BacktestPanel />}
+      {tab === "setupb" && <SetupBWeeklyPanel />}
 
       {tab === "monthly" && (
         <>

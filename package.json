@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "tsx scripts/test-engine.ts && tsx scripts/test-weekly.ts && tsx scripts/test-backtest.ts && tsx scripts/test-setup-b-weekly.ts",
+    "test": "tsx scripts/test-engine.ts && tsx scripts/test-weekly.ts && tsx scripts/test-backtest.ts && tsx scripts/test-setup-b-weekly.ts && tsx scripts/test-setup-b-weekly-backtest.ts",
     "build-snapshot": "tsx scripts/build-snapshot.ts",
     "fetch-universes": "node --experimental-strip-types scripts/fetch-universes.ts",
     "typecheck": "tsc --noEmit",

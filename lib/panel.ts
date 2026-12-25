@@ -15,6 +15,8 @@ export interface SymbolSeries {
   weeks: string[];
   close: (number | null)[];
   open: (number | null)[];
+  high: (number | null)[];
+  low: (number | null)[];
   sortino: (number | null)[];
   rsi: (number | null)[];
   ratio: (number | null)[];
@@ -80,7 +82,7 @@ export function symbolSeries(rawWeekly: WeekBar[], monthly: MonthBar[]): SymbolS
     eligible.push(listed && ema10[w] != null && closes[w] > ema10[w] ? 1 : 0);
     if (flag === 1) anyReversal = true;
   }
-  return anyReversal ? { weeks, close, open, sortino, rsi, ratio, eligible, reversal } : null;
+  return anyReversal ? { weeks, close, open, high: highs, low: lows, sortino, rsi, ratio, eligible, reversal } : null;
 }
 
 const round = (v: number | null | undefined, d: number) => (v == null ? null : Number(v.toFixed(d)));
@@ -122,6 +124,8 @@ export function buildPanel(
     const fill = () => new Array<number | null>(weeks.length).fill(null);
     const close = fill();
     const open = fill();
+    const high = fill();
+    const low = fill();
     const sortino = fill();
     const rsi = fill();
     const ratio = fill();
@@ -131,13 +135,15 @@ export function buildPanel(
       const p = pos.get(s.weeks[i])!;
       close[p] = round(s.close[i], 2);
       open[p] = round(s.open[i], 2);
+      high[p] = round(s.high[i], 2);
+      low[p] = round(s.low[i], 2);
       sortino[p] = round(s.sortino[i], 3);
       rsi[p] = round(s.rsi[i], 1);
       ratio[p] = round(s.ratio[i], 3);
       eligible[p] = s.eligible[i];
       reversal[p] = s.reversal[i];
     }
-    stocks[sym] = { close, open, sortino, rsi, ratio, eligible, reversal };
+    stocks[sym] = { close, open, high, low, sortino, rsi, ratio, eligible, reversal };
   }
 
   const benchOut: Record<string, (number | null)[]> = {};

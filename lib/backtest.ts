@@ -37,6 +37,9 @@ export interface Panel {
   stocks: Record<
     string,
     {
+      /** Weekly high and low, split-adjusted. Added for the Setup B weekly backtest; absent in panels built before that. */
+      high?: (number | null)[];
+      low?: (number | null)[];
       close: (number | null)[];
       open?: (number | null)[];
       sortino: (number | null)[];
