@@ -38,6 +38,7 @@ function panelWith(stocks: Record<string, Series>, lb: number[], n: number): Pan
       sortino: s.score,
       rsi: s.score.map((v) => (v == null ? null : 60)),
       ratio: s.score,
+      eligible: s.score.map((v) => (v == null ? 0 : 1)),
       reversal: s.score.map((v) => (v == null ? 0 : 1)),
     };
   }
@@ -178,9 +179,10 @@ test("at a month-end the best-scored stocks fill the empty slots, and the rest o
   assert.deepEqual(res.nextAction, { kind: "hold" });
 });
 
-test("a change in the ranking alone does not trade: Sortino is a filter, not a rank", () => {
-  // Picks = 1. A (score 3) is bought at the 27 Jan month-end. C jumps above it in mid-February (week 5), but A still
-  // passes the Sortino filter, so nothing is sold. Trades happen only at the first month-end (executed 3 Feb).
+test("a change in the ranking does not trade mid-month, only at the next month-end", () => {
+  // Picks = 1. A (score 3) is bought at the 27 Jan month-end (executed 3 Feb). C overtakes A in mid-February
+  // (week 5). Nothing is sold mid-month, because A still passes the filters. At the 24 Feb month-end A is outside
+  // the top 1, so it is sold and C replaces it (executed 2 Mar, week 8).
   const panel = panelWith(
     {
       AAA: { close: flat, score: Array(N).fill(3) },
@@ -192,11 +194,12 @@ test("a change in the ranking alone does not trade: Sortino is a filter, not a r
   );
   const res = runBacktest(panel, params(false, 1));
   const weeksTraded = [...new Set(res.trades.map((t) => t.week))].sort();
-  assert.deepEqual(weeksTraded, [W[0], W[4]]);
-  assert.equal(res.trades.filter((t) => t.symbol === "CCC").length, 0);
+  assert.deepEqual(weeksTraded, [W[0], W[4], W[8]]);
+  assert.equal(res.trades.filter((t) => t.symbol === "CCC" && t.side === "BUY").length, 1);
+  assert.equal(res.trades.find((t) => t.symbol === "CCC" && t.side === "BUY")!.week, W[8]);
 });
 
-test("at a month-end a holding whose Sortino falls to the threshold is sold, and the top candidate takes its slot", () => {
+test("at a month-end a holding whose Sortino falls to the threshold drops out of the holdable list and is sold", () => {
   // Picks = 2. A and B are bought at the 27 Jan month-end (executed 3 Feb). B's Sortino drops to 0 in week 7 (the
   // 24 Feb month-end), which is not above the threshold of 0, so B is sold at week 8. The best candidate not held
   // is C (score 1), and it takes B's 50,000 at week 8.
@@ -215,7 +218,7 @@ test("at a month-end a holding whose Sortino falls to the threshold is sold, and
   assert.deepEqual(w8.filter((t) => t.side === "SELL").map((t) => t.symbol), ["BBB"]);
   assert.deepEqual(w8.filter((t) => t.side === "BUY").map((t) => t.symbol), ["CCC"]);
   assert.ok(Math.abs(w8.find((t) => t.side === "BUY")!.value - 50000) < 1);
-  assert.match(res.positions.find((p) => p.symbol === "BBB")!.exitReason, /Sortino not above 0 at month-end/);
+  assert.match(res.positions.find((p) => p.symbol === "BBB")!.exitReason, /Outside top 2 by close \/ 52W low at month-end/);
   // AAA passes the filter throughout, so it is bought once and never sold.
   assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "BUY").length, 1);
   assert.equal(res.trades.filter((t) => t.symbol === "AAA" && t.side === "SELL").length, 0);
@@ -443,12 +446,13 @@ test("the position log names the replacement and the EMA exit, and marks open po
 
 /** A panel with every entry field given directly, for tests of the threshold and ranking rules. */
 function rawPanel(
-  stocks: Record<string, { close: number[]; sortino: number | null[]; rsi: number | null[]; ratio: number | null[]; reversal: number[] }>,
+  stocks: Record<string, { close: number[]; sortino: number | null[]; rsi: number | null[]; ratio: number | null[]; eligible?: number[]; reversal: number[] }>,
   lb: number[],
   n: number,
 ): Panel {
   const full: Panel["stocks"] = {};
-  for (const [sym, s] of Object.entries(stocks)) full[sym] = { ...s, open: s.close };
+  // A reversal week is also a holdable week unless a test says otherwise.
+  for (const [sym, s] of Object.entries(stocks)) full[sym] = { eligible: s.reversal, ...s, open: s.close };
   return { index: "test", generatedAt: "", weeks: weeks(n), stocks: full, liquidbees: lb, liquidbeesOpen: lb, benchmarks: { "Nifty 50": lb.slice() } };
 }
 
@@ -473,6 +477,18 @@ test("close over the 52-week low: the lowest of the previous 52 weekly lows, not
   assert.ok(Math.abs(r[52]! - 1.5) < 1e-12); // previous 52 lows are all 10
   assert.ok(Math.abs(r[56]! - 15 / 8) < 1e-12); // week 55's low of 8 is now in the window
   assert.ok(Math.abs(r[59]! - 15 / 8) < 1e-12);
+});
+
+test("a 52-week low more than 50% below its own week's close is ignored as a data error", () => {
+  // Week 3 has a bogus low of 2 against a close of 20 (a demerger or unadjusted split). It must not set the 52-week low.
+  const closes: (number | null)[] = Array(60).fill(20);
+  const lows: (number | null)[] = Array(60).fill(18);
+  lows[3] = 2;
+  const r = low52Ratio(closes, lows);
+  assert.ok(Math.abs(r[52]! - 20 / 18) < 1e-12, `ratio ${r[52]}`);
+  // A genuine 40% drop (low 12 against a close of 20) is kept: only lows more than 50% below count as errors.
+  lows[3] = 12;
+  assert.ok(Math.abs(low52Ratio(closes, lows)[52]! - 20 / 12) < 1e-12);
 });
 
 test("reversal candle: low in the band (-5% to +2% of the 10W EMA), close above the EMA, close in the top 25% of the range", () => {
@@ -546,7 +562,29 @@ test("a Sortino at or below the threshold at a month-end is an exit, even when t
   const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
   const aaa = res.positions.find((p) => p.symbol === "AAA")!;
   assert.equal(aaa.exitWeek, W[8]);
-  assert.match(aaa.exitReason, /Sortino not above 2 at month-end/);
+  // Sortino 1 is not above the threshold of 2, so AAA is not holdable and falls outside the top 1.
+  assert.match(aaa.exitReason, /Outside top 1 by close \/ 52W low at month-end/);
+});
+
+test("a holding without a reversal candle at a month-end is kept while it stays in the top N of the holdable list", () => {
+  // AAA shows a reversal candle only in week 3 (the 27 Jan month-end), so it is bought then. It has no reversal
+  // candle at the 24 Feb month-end, but it is still the top holdable stock, so it is not sold.
+  const panel = rawPanel(
+    {
+      AAA: {
+        close: flat,
+        sortino: Array(N).fill(3),
+        rsi: Array(N).fill(60),
+        ratio: Array(N).fill(1.5),
+        eligible: Array(N).fill(1),
+        reversal: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+      },
+    },
+    flat,
+    N,
+  );
+  const res = runBacktest(panel, { ...params(false, 1), minSortino: 2, minRsi: 50 });
+  assert.deepEqual(res.positions.map((p) => [p.symbol, p.status]), [["AAA", "open"]]);
 });
 
 test("a panel built before the entry rules changed is rejected with a clear message", () => {

@@ -31,7 +31,7 @@ export interface Panel {
   /**
    * close: weekly close. open: opening price of the week's first trading day (split-adjusted).
    * sortino: 52-week Sortino. rsi: Wilder RSI(14). ratio: close / lowest weekly low of the previous 52 weeks.
-   * reversal: 1 if the week is a reversal candle at the 10W EMA on the monthly shortlist (see lib/signals.ts).
+   * eligible: 1 if on the monthly shortlist and above the 10W EMA. reversal: 1 if the week is a reversal candle (lib/signals.ts).
    * If open is missing, trades fall back to the weekly close.
    */
   stocks: Record<
@@ -42,6 +42,7 @@ export interface Panel {
       sortino: (number | null)[];
       rsi: (number | null)[];
       ratio: (number | null)[];
+      eligible: (number | null)[];
       reversal: (number | null)[];
     }
   >;
@@ -227,10 +228,31 @@ export function candidatesAt(panel: Panel, i: number, f: { minSortino: number; m
 }
 
 /**
+ * Holdable stocks at week i's close, best first by close over the 52-week low: on the monthly shortlist, above the
+ * 10W EMA (no reversal candle needed, since a holding rarely shows one), with a Sortino above `minSortino` and an
+ * RSI above `minRsi`. A month-end sells any holding outside the top `picks` of this list.
+ */
+export function holdableAt(panel: Panel, i: number, f: { minSortino: number; minRsi: number }): Candidate[] {
+  const out: Candidate[] = [];
+  for (const [symbol, s] of Object.entries(panel.stocks)) {
+    if (s.eligible[i] !== 1) continue;
+    const sortino = s.sortino[i];
+    const rsi = s.rsi[i];
+    const ratio = s.ratio[i];
+    if (sortino == null || sortino <= f.minSortino) continue;
+    if (rsi == null || rsi <= f.minRsi) continue;
+    if (ratio == null) continue;
+    out.push({ symbol, sortino, rsi, ratio });
+  }
+  out.sort((a, b) => b.ratio - a.ratio || a.symbol.localeCompare(b.symbol));
+  return out;
+}
+
+/**
  * The action decided at the close of week i, given the holdings the portfolio has at that close.
- * Exits: a held stock closing below its 10W EMA (any week), or at a month-end a held stock whose 52-week Sortino
- * is not above `minSortino` (or is missing). Candidates: the best-ranked entry candidates not already held.
- * A month-end also fills empty slots up to `picks`. Other weeks buy only as replacements for exits.
+ * Exits: a held stock closing below its 10W EMA (any week), or at a month-end a held stock outside the top `picks`
+ * of the holdable list (see holdableAt). Candidates: stocks with a reversal candle that pass the filters, best
+ * first, not already held. A month-end also fills empty slots up to `picks`. Other weeks buy only as replacements.
  */
 export function planAt(
   panel: Panel,
@@ -242,6 +264,7 @@ export function planAt(
   f: { minSortino: number; minRsi: number },
 ): Action {
   const ranked = candidatesAt(panel, i, f);
+  const topHoldable = new Set(holdableAt(panel, i, f).slice(0, picks).map((c) => c.symbol));
   const held = Object.keys(port.shares)
     .filter((s) => s !== PARK && port.shares[s] > 0)
     .sort();
@@ -252,13 +275,12 @@ export function planAt(
     const close = panel.stocks[sym]?.close[i];
     const e = emas[sym]?.[i];
     const belowEma = close != null && e != null && close < e;
-    const sortino = panel.stocks[sym]?.sortino[i];
-    const weakSortino = monthEnd && (sortino == null || sortino <= f.minSortino);
-    if (!belowEma && !weakSortino) continue;
+    const outOfTop = monthEnd && !topHoldable.has(sym);
+    if (!belowEma && !outOfTop) continue;
     exits.push(sym);
     const emaText = "Closed below 10W EMA";
-    const sortinoText = `Sortino not above ${f.minSortino} at month-end`;
-    exitReasons[sym] = belowEma && weakSortino ? `${emaText}; ${sortinoText}` : belowEma ? emaText : sortinoText;
+    const rankText = `Outside top ${picks} by close / 52W low at month-end`;
+    exitReasons[sym] = belowEma && outOfTop ? `${emaText}; ${rankText}` : belowEma ? emaText : rankText;
   }
 
   // Month-ends also refill empty slots. Mid-month, a slot only reopens through an exit.
@@ -520,7 +542,7 @@ export function runBacktest(panel: Panel, params: BacktestParams): BacktestResul
   if (i0 < 0 || iN < 0 || iN - i0 < 3) throw new Error("Choose a longer date range (at least four weeks).");
   if (params.picks < 1 || params.picks > 50) throw new Error("Number of stocks must be between 1 and 50.");
   if (params.capital <= 0) throw new Error("Capital must be positive.");
-  if (Object.values(panel.stocks).some((s) => !("reversal" in s))) {
+  if (Object.values(panel.stocks).some((s) => !("reversal" in s) || !("eligible" in s))) {
     throw new Error("The backtest data was built before the entry rules changed. Run the Backtest data workflow.");
   }
   if (tradePrice(panel, PARK, i0) == null) {

@@ -4,6 +4,7 @@
 //   sortino           52-week Sortino ratio (raw, before any threshold)
 //   rsi               Wilder RSI(14) on weekly closes
 //   ratio             weekly close / lowest weekly low of the previous 52 weeks
+//   eligible          1 if the stock is on the monthly shortlist and its close is above the 10W EMA (a holding's rank universe)
 //   reversal          1 if the week is a reversal candle at the 10W EMA on the monthly shortlist (see lib/signals.ts)
 import { DEFAULT_PARAMS, ema, evaluateShortlist, type MonthBar } from "./engine";
 import { sortinoAt, WEEKLY_EMA_SPAN, type WeekBar } from "./weekly";
@@ -17,6 +18,7 @@ export interface SymbolSeries {
   sortino: (number | null)[];
   rsi: (number | null)[];
   ratio: (number | null)[];
+  eligible: (number | null)[];
   reversal: (number | null)[];
 }
 
@@ -62,6 +64,7 @@ export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeri
   const open: (number | null)[] = [];
   const sortino: (number | null)[] = [];
   const reversal: (number | null)[] = [];
+  const eligible: (number | null)[] = [];
   let anyReversal = false;
   for (let w = 0; w < weekly.length; w++) {
     const k = latestMonthBefore(months, weekly[w].week.slice(0, 7));
@@ -72,9 +75,10 @@ export function symbolSeries(weekly: WeekBar[], monthly: MonthBar[]): SymbolSeri
     open.push(weekly[w].open ?? null);
     sortino.push(sortinoAt(closes, w));
     reversal.push(flag);
+    eligible.push(listed && ema10[w] != null && closes[w] > ema10[w] ? 1 : 0);
     if (flag === 1) anyReversal = true;
   }
-  return anyReversal ? { weeks, close, open, sortino, rsi, ratio, reversal } : null;
+  return anyReversal ? { weeks, close, open, sortino, rsi, ratio, eligible, reversal } : null;
 }
 
 const round = (v: number | null | undefined, d: number) => (v == null ? null : Number(v.toFixed(d)));
@@ -119,6 +123,7 @@ export function buildPanel(
     const sortino = fill();
     const rsi = fill();
     const ratio = fill();
+    const eligible = fill();
     const reversal = fill();
     for (let i = 0; i < s.weeks.length; i++) {
       const p = pos.get(s.weeks[i])!;
@@ -127,9 +132,10 @@ export function buildPanel(
       sortino[p] = round(s.sortino[i], 3);
       rsi[p] = round(s.rsi[i], 1);
       ratio[p] = round(s.ratio[i], 3);
+      eligible[p] = s.eligible[i];
       reversal[p] = s.reversal[i];
     }
-    stocks[sym] = { close, open, sortino, rsi, ratio, reversal };
+    stocks[sym] = { close, open, sortino, rsi, ratio, eligible, reversal };
   }
 
   const benchOut: Record<string, (number | null)[]> = {};

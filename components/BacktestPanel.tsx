@@ -273,7 +273,7 @@ export default function BacktestPanel() {
             </label>
           </div>
           <div className="text-sm text-gray-700">
-            Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings with Sortino not above {minSortino} and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+            Entry: weekly reversal candle at the 10W EMA, Sortino above {minSortino}, RSI(14) above {minRsi}, ranked by close / 52W low, whole shares · Signal at the weekly close, trade at the next week's open · Weights are never rebalanced · Month-end: sell holdings outside the top {picks} by close / 52W low (holdable list) and fill empty slots · Weekly: sell a holding closing below its 10W EMA · Cash raised is split equally among new entrants · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -303,7 +303,8 @@ export default function BacktestPanel() {
           <p><strong>Reversal candle (entry signal):</strong> in the week, the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week), its weekly close is above its 10-week EMA, its weekly low is between 5% below and 2% above the 10-week EMA, and its close is in the top 25% of the week&apos;s range (the close is more than 0.75 of the way from the low to the high).</p>
           <p><strong>Filters:</strong> a reversal candle is a buy only if the 52-week Sortino ratio (risk-free rate 6.5% a year) is above {minSortino} and the weekly RSI(14) is above {minRsi}. Both thresholds are set in Settings.</p>
           <p><strong>Ranking:</strong> the candidates that pass every filter are sorted by close divided by the lowest weekly low of the previous 52 weeks, highest first. The top {picks} are the stocks the portfolio can hold.</p>
-          <p><strong>Month-end check:</strong> at the last weekly close of each calendar month, any held stock whose 52-week Sortino is not above {minSortino} (or is missing) is sold. Empty slots are then filled from the top-ranked candidates not held.</p>
+          <p><strong>Holdable list:</strong> the stocks that may be held are on the monthly shortlist, have a close above their 10-week EMA, have a 52-week Sortino above {minSortino} and an RSI above {minRsi}. A reversal candle is not needed to keep a holding. This list is ranked by close divided by the 52-week low.</p>
+          <p><strong>Month-end check:</strong> at the last weekly close of each calendar month, any held stock outside the top {picks} of the holdable list is sold. This includes a holding whose Sortino has fallen to {minSortino} or below. Empty slots are then filled from the top-ranked entry candidates not held.</p>
           <p><strong>Weekly exit and replacement:</strong> every week, a held stock whose weekly close is below its 10-week EMA is sold. The top-ranked candidate not already held is bought to replace it. Mid-month buys happen only in this replacement step.</p>
           <p><strong>Cash distribution:</strong> all cash raised in a step (the sale proceeds, plus any cash already in LiquidBees) is split equally among the new entrants. With one candidate for several sales, that one stock takes all the cash, so the position size is not capped. If there is no candidate, the cash stays in LiquidBees.</p>
           <p><strong>Whole shares:</strong> every buy rounds down to whole shares. The rupees left over stay in cash, and the next parking step puts them into LiquidBees.</p>
@@ -346,10 +347,10 @@ export default function BacktestPanel() {
               <div>
                 <h2 className="font-semibold">Next trade (from the close of {r.weeks[r.weeks.length - 1]})</h2>
                 <p className="text-sm text-gray-700">
-                  {r.nextAction.kind === "hold" && `No trade: no holding is below its 10-week EMA, and no holding fails the Sortino filter (checked at month-ends only). Trades would be made at the next week's open.`}
+                  {r.nextAction.kind === "hold" && `No trade: no holding is below its 10-week EMA, and every holding is in the top ${picks} of the holdable list (checked at month-ends only). Trades would be made at the next week's open.`}
                   {r.nextAction.kind === "trade" && [
                     r.nextAction.exits.length > 0 &&
-                      `Sell ${r.nextAction.exits.join(", ")} (below its 10-week EMA, or Sortino not above ${minSortino} at a month-end).`,
+                      `Sell ${r.nextAction.exits.join(", ")} (below its 10-week EMA, or outside the top ${picks} of the holdable list at a month-end).`,
                     r.nextAction.replacements.length > 0 &&
                       `Buy ${r.nextAction.replacements.join(", ")}.`,
                     r.nextAction.fills.length > 0 &&

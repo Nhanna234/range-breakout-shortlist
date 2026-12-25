@@ -57,7 +57,11 @@ export function rsiSeries(closes: (number | null)[], period = 14): (number | nul
 /**
  * Close divided by the lowest weekly low of the previous 52 weeks (the current week is excluded, so a new
  * low this week shows as a ratio near 1). Null until 52 prior lows exist.
+ * A low more than 50% below its own week's close is ignored: such lows are data errors (demergers and
+ * unadjusted corporate actions in early Yahoo history), not real trading.
  */
+export const LOW_OUTLIER_FRACTION = 0.5;
+
 export function low52Ratio(closes: (number | null)[], lows: (number | null)[], weeks = SORTINO_WEEKS): (number | null)[] {
   const out: (number | null)[] = new Array(closes.length).fill(null);
   for (let i = weeks; i < closes.length; i++) {
@@ -71,9 +75,11 @@ export function low52Ratio(closes: (number | null)[], lows: (number | null)[], w
         complete = false;
         break;
       }
+      const ck = closes[k];
+      if (ck != null && l < ck * LOW_OUTLIER_FRACTION) continue; // data error, not a trade
       if (l < low) low = l;
     }
-    if (complete && low > 0) out[i] = c / low;
+    if (complete && Number.isFinite(low) && low > 0) out[i] = c / low;
   }
   return out;
 }
