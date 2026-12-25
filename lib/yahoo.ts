@@ -38,12 +38,11 @@ interface RawBar {
  * when Yahoo supplies them, and falls back to raw closes otherwise.
  */
 async function fetchChart(
-  symbol: string,
+  ySym: string,
   interval: "1mo" | "1wk",
   range: string,
   revalidateSeconds: number,
 ): Promise<RawBar[]> {
-  const ySym = nseToYahoo(symbol);
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}` +
     `?interval=${interval}&range=${range}&includeAdjustedClose=true`;
@@ -81,7 +80,7 @@ export async function fetchMonthly(
   symbol: string,
   opts: { revalidateSeconds?: number } = {},
 ): Promise<MonthBar[]> {
-  const bars = await fetchChart(symbol, "1mo", "max", opts.revalidateSeconds ?? 60 * 60 * 12);
+  const bars = await fetchChart(nseToYahoo(symbol), "1mo", "max", opts.revalidateSeconds ?? 60 * 60 * 12);
   const currentMonth = monthKeyIST(Math.floor(Date.now() / 1000));
   return bars
     .map((b) => ({ month: monthKeyIST(b.ts), close: b.close }))
@@ -94,9 +93,17 @@ export async function fetchMonthly(
  */
 export async function fetchWeekly(
   symbol: string,
-  opts: { revalidateSeconds?: number } = {},
+  opts: { revalidateSeconds?: number; range?: string } = {},
 ): Promise<WeekBar[]> {
-  const bars = await fetchChart(symbol, "1wk", "5y", opts.revalidateSeconds ?? 60 * 60 * 12);
+  return fetchWeeklyYahoo(nseToYahoo(symbol), opts);
+}
+
+/** Weekly history for any Yahoo symbol (e.g. "^NSEI", "^CRSLDX", "LIQUIDBEES.NS"). */
+export async function fetchWeeklyYahoo(
+  ySym: string,
+  opts: { revalidateSeconds?: number; range?: string } = {},
+): Promise<WeekBar[]> {
+  const bars = await fetchChart(ySym, "1wk", opts.range ?? "5y", opts.revalidateSeconds ?? 60 * 60 * 12);
   const currentWeek = weekKeyIST(Math.floor(Date.now() / 1000));
   return bars
     .map((b) => ({ week: weekKeyIST(b.ts), close: b.close }))

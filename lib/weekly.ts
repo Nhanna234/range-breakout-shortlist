@@ -28,17 +28,20 @@ export interface WeeklyMetrics {
 }
 
 /**
- * Annualised Sortino ratio over the last `weeks` weekly returns.
+ * Annualised Sortino ratio over the `weeks` weekly returns ending at index `end` (inclusive).
  * The target return is the weekly risk-free rate (6.5% a year), so the numerator is the excess
  * return over that rate. Downside deviation uses every week in the window, counting only the
  * weeks that fall below the target. Returns null if there is not enough history.
  */
-export function sortinoRatio(closes: number[], weeks = SORTINO_WEEKS): number | null {
-  if (closes.length < weeks + 1) return null;
-  const tail = closes.slice(-(weeks + 1));
+export function sortinoAt(closes: (number | null)[], end: number, weeks = SORTINO_WEEKS): number | null {
+  if (end - weeks < 0) return null;
   const excess: number[] = [];
-  for (let i = 1; i < tail.length; i++) excess.push(tail[i] / tail[i - 1] - 1 - RISK_FREE_WEEKLY);
-
+  for (let i = end - weeks + 1; i <= end; i++) {
+    const prev = closes[i - 1];
+    const cur = closes[i];
+    if (prev == null || cur == null) return null;
+    excess.push(cur / prev - 1 - RISK_FREE_WEEKLY);
+  }
   const mean = excess.reduce((s, r) => s + r, 0) / excess.length;
   const downsideVar = excess.reduce((s, r) => s + Math.min(r, 0) ** 2, 0) / excess.length;
   const downside = Math.sqrt(downsideVar);
@@ -46,6 +49,11 @@ export function sortinoRatio(closes: number[], weeks = SORTINO_WEEKS): number | 
 
   const annualised = (mean * 52) / (downside * Math.sqrt(52));
   return Math.min(annualised, SORTINO_CAP);
+}
+
+/** Sortino over the last `weeks` returns of a closes array. */
+export function sortinoRatio(closes: number[], weeks = SORTINO_WEEKS): number | null {
+  return sortinoAt(closes, closes.length - 1, weeks);
 }
 
 export function weeklyMetrics(bars: WeekBar[]): WeeklyMetrics {

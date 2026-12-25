@@ -1,0 +1,306 @@
+// Weekly-rebalanced equal-weight backtest of the monthly shortlist + weekly 10W EMA strategy.
+// Pure functions: the same code runs in the browser (for date/cost changes) and in tests.
+//
+// Rules (fixed by the design):
+//  - Signal at the close of week t: stocks on the monthly shortlist (as of the prior completed month)
+//    whose weekly close is above their 10W EMA, ranked by 52W Sortino, top N.
+//  - Trades execute at the close of week t+1 (so no trade uses a price from before the signal).
+//  - Each pick gets 1/N of the portfolio. Unfilled slots and leftover cash are parked in LiquidBees.
+//  - Every buy and sell pays the Zerodha-style costs in lib/costs.ts (if costs are switched on).
+import { buyCost, sellCost } from "./costs";
+import { RISK_FREE_WEEKLY } from "./weekly";
+
+export const PARK = "LIQUIDBEES";
+
+/** Pre-computed weekly data for one index. Built by scripts/build-backtest.ts. */
+export interface Panel {
+  index: string;
+  generatedAt: string;
+  /** Monday of each week, "YYYY-MM-DD", ascending. */
+  weeks: string[];
+  /** score = Sortino when the stock is eligible that week (on monthly list and above 10W EMA), else null. */
+  stocks: Record<string, { close: (number | null)[]; score: (number | null)[] }>;
+  liquidbees: (number | null)[];
+  benchmarks: Record<string, (number | null)[]>;
+}
+
+export interface BacktestParams {
+  start: string;
+  end: string;
+  capital: number;
+  picks: number;
+  costs: boolean;
+}
+
+export interface Metrics {
+  totalReturn: number;
+  cagr: number;
+  vol: number;
+  sharpe: number | null;
+  sortino: number | null;
+  maxDrawdown: number;
+  calmar: number | null;
+  years: number;
+}
+
+export interface Trade {
+  week: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  value: number;
+  cost: number;
+}
+
+export interface Holding {
+  symbol: string;
+  shares: number;
+  price: number;
+  value: number;
+  weight: number;
+  score: number | null;
+}
+
+export interface BacktestResult {
+  weeks: string[];
+  equity: number[];
+  benchmarks: Record<string, number[]>;
+  metrics: { strategy: Metrics; benchmarks: Record<string, Metrics> };
+  trades: Trade[];
+  totalCost: number;
+  /** Portfolio at the end date, after that week's trades. */
+  holdings: Holding[];
+  cash: number;
+  endValue: number;
+  /** The picks the strategy would buy next, from the signal at the end date. */
+  nextPicks: { symbol: string; score: number; weight: number }[];
+  nextParkedWeight: number;
+}
+
+interface Portfolio {
+  cash: number;
+  shares: Record<string, number>;
+  lastPrice: Record<string, number>;
+}
+
+function stockPrice(panel: Panel, sym: string, i: number): number | null {
+  if (sym === PARK) return panel.liquidbees[i] ?? null;
+  return panel.stocks[sym]?.close[i] ?? null;
+}
+
+/** Signal at week i: the picks and target weights (weights sum to 1). */
+export function decide(panel: Panel, i: number, picks: number): { picks: { symbol: string; score: number }[]; target: Record<string, number> } {
+  const cands: { symbol: string; score: number }[] = [];
+  for (const [symbol, s] of Object.entries(panel.stocks)) {
+    const score = s.score[i];
+    if (score != null && s.close[i] != null) cands.push({ symbol, score });
+  }
+  cands.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
+  const top = cands.slice(0, picks);
+  const target: Record<string, number> = {};
+  for (const t of top) target[t.symbol] = 1 / picks;
+  const parked = (picks - top.length) / picks;
+  if (parked > 0) target[PARK] = parked;
+  return { picks: top, target };
+}
+
+/** Trade the portfolio to the target weights at week i. Returns the trades made. */
+function rebalance(
+  panel: Panel,
+  port: Portfolio,
+  target: Record<string, number>,
+  i: number,
+  week: string,
+  costsOn: boolean,
+): Trade[] {
+  const trades: Trade[] = [];
+  const assets = new Set<string>([...Object.keys(port.shares).filter((s) => port.shares[s] > 0), ...Object.keys(target)]);
+
+  // Value at this week's close, using the last known price for any asset with a gap.
+  const priceOf = (sym: string): number | null => {
+    const p = stockPrice(panel, sym, i);
+    if (p != null) port.lastPrice[sym] = p;
+    return p ?? port.lastPrice[sym] ?? null;
+  };
+  let value = port.cash;
+  for (const sym of assets) {
+    const p = priceOf(sym);
+    if (p != null) value += (port.shares[sym] ?? 0) * p;
+  }
+
+  // Sells first, so cash is available for buys.
+  for (const sym of assets) {
+    const held = port.shares[sym] ?? 0;
+    const p = stockPrice(panel, sym, i);
+    if (held <= 0 || p == null) continue;
+    const current = held * p;
+    const wanted = value * (target[sym] ?? 0);
+    if (current <= wanted) continue;
+    const sellValue = wanted <= 0 ? current : current - wanted;
+    const soldShares = wanted <= 0 ? held : sellValue / p;
+    const cost = costsOn ? sellCost(soldShares * p) : 0;
+    port.shares[sym] = held - soldShares;
+    if (port.shares[sym] < 1e-9) port.shares[sym] = 0;
+    port.cash += soldShares * p - cost;
+    trades.push({ week, symbol: sym, side: "SELL", value: soldShares * p, cost });
+  }
+
+  // Buys: size all buys to fit the cash on hand, after costs.
+  const buys: { sym: string; value: number; price: number }[] = [];
+  for (const sym of assets) {
+    const p = stockPrice(panel, sym, i);
+    if (p == null) continue;
+    const current = (port.shares[sym] ?? 0) * p;
+    const wanted = value * (target[sym] ?? 0);
+    if (wanted > current) buys.push({ sym, value: wanted - current, price: p });
+  }
+  const totalBuy = buys.reduce((s, b) => s + b.value, 0);
+  if (totalBuy > 0) {
+    const costRatio = costsOn ? buyCost(totalBuy) / totalBuy : 0;
+    const scale = Math.min(1, port.cash / (totalBuy * (1 + costRatio)));
+    for (const b of buys) {
+      const v = b.value * scale;
+      const cost = costsOn ? buyCost(v) : 0;
+      port.shares[b.sym] = (port.shares[b.sym] ?? 0) + v / b.price;
+      port.cash -= v + cost;
+      trades.push({ week, symbol: b.sym, side: "BUY", value: v, cost });
+    }
+  }
+
+  // Leftover cash (small, or from a stock with no price) is parked in LiquidBees.
+  const parkPrice = stockPrice(panel, PARK, i);
+  if (parkPrice != null && port.cash > 1) {
+    const ratio = costsOn ? 1 + buyCost(1) : 1;
+    const v = port.cash / ratio;
+    const cost = costsOn ? buyCost(v) : 0;
+    port.shares[PARK] = (port.shares[PARK] ?? 0) + v / parkPrice;
+    port.cash -= v + cost;
+    trades.push({ week, symbol: PARK, side: "BUY", value: v, cost });
+  }
+  return trades;
+}
+
+function markValue(panel: Panel, port: Portfolio, i: number): number {
+  let v = port.cash;
+  for (const [sym, n] of Object.entries(port.shares)) {
+    if (n <= 0) continue;
+    const p = stockPrice(panel, sym, i);
+    if (p != null) port.lastPrice[sym] = p;
+    v += n * (p ?? port.lastPrice[sym] ?? 0);
+  }
+  return v;
+}
+
+export function computeMetrics(values: number[], weeksPerYear = 52): Metrics {
+  const n = values.length;
+  const years = Math.max((n - 1) / weeksPerYear, 1e-9);
+  const first = values[0];
+  const last = values[n - 1];
+  const totalReturn = last / first - 1;
+  const cagr = Math.pow(last / first, 1 / years) - 1;
+
+  const rets: number[] = [];
+  for (let k = 1; k < n; k++) rets.push(values[k] / values[k - 1] - 1);
+  const mean = rets.reduce((s, r) => s + r, 0) / Math.max(rets.length, 1);
+  const variance = rets.reduce((s, r) => s + (r - mean) ** 2, 0) / Math.max(rets.length - 1, 1);
+  const vol = Math.sqrt(variance) * Math.sqrt(weeksPerYear);
+  const excess = rets.map((r) => r - RISK_FREE_WEEKLY);
+  const meanExcess = excess.reduce((s, r) => s + r, 0) / Math.max(excess.length, 1);
+  const sharpe = vol > 0 ? (meanExcess * weeksPerYear) / vol : null;
+  const dd = Math.sqrt(excess.reduce((s, r) => s + Math.min(r, 0) ** 2, 0) / Math.max(excess.length, 1));
+  const sortino = dd > 0 ? (meanExcess * weeksPerYear) / (dd * Math.sqrt(weeksPerYear)) : null;
+
+  let peak = values[0];
+  let maxDrawdown = 0;
+  for (const v of values) {
+    peak = Math.max(peak, v);
+    maxDrawdown = Math.min(maxDrawdown, v / peak - 1);
+  }
+  const calmar = maxDrawdown < 0 ? cagr / -maxDrawdown : null;
+  return { totalReturn, cagr, vol, sharpe, sortino, maxDrawdown, calmar, years };
+}
+
+/** Benchmark closes from week i0 to iN, forward-filled over gaps and scaled to the capital. */
+function benchmarkPath(closes: (number | null)[], i0: number, iN: number, capital: number, name: string): number[] {
+  let last: number | null = null;
+  const out: number[] = [];
+  for (let i = i0; i <= iN; i++) {
+    if (closes[i] != null) last = closes[i];
+    if (last == null) throw new Error(`No ${name} price at or before the start date.`);
+    out.push(last);
+  }
+  const base = out[0];
+  return out.map((c) => (c / base) * capital);
+}
+
+export function runBacktest(panel: Panel, params: BacktestParams): BacktestResult {
+  const { weeks } = panel;
+  const i0 = weeks.findIndex((w) => w >= params.start);
+  let iN = -1;
+  for (let i = weeks.length - 1; i >= 0; i--) {
+    if (weeks[i] <= params.end) {
+      iN = i;
+      break;
+    }
+  }
+  if (i0 < 0 || iN < 0 || iN - i0 < 3) throw new Error("Choose a longer date range (at least four weeks).");
+  if (params.picks < 1 || params.picks > 50) throw new Error("Number of stocks must be between 1 and 50.");
+  if (params.capital <= 0) throw new Error("Capital must be positive.");
+  if (stockPrice(panel, PARK, i0) == null) {
+    throw new Error(`No LiquidBees price on ${weeks[i0]}. Pick a later start date.`);
+  }
+
+  const port: Portfolio = { cash: params.capital, shares: {}, lastPrice: {} };
+  const trades: Trade[] = [];
+  const equity: number[] = [];
+
+  // Week i0: everything goes into LiquidBees until the first signal can be traded.
+  trades.push(...rebalance(panel, port, { [PARK]: 1 }, i0, weeks[i0], params.costs));
+  equity.push(markValue(panel, port, i0));
+  let pending = decide(panel, i0, params.picks).target;
+
+  for (let i = i0 + 1; i <= iN; i++) {
+    trades.push(...rebalance(panel, port, pending, i, weeks[i], params.costs));
+    equity.push(markValue(panel, port, i));
+    pending = i < iN ? decide(panel, i, params.picks).target : pending;
+  }
+
+  const endValue = equity[equity.length - 1];
+  const holdings: Holding[] = [];
+  for (const [sym, n] of Object.entries(port.shares)) {
+    if (n <= 0) continue;
+    const price = stockPrice(panel, sym, iN) ?? port.lastPrice[sym] ?? 0;
+    const value = n * price;
+    holdings.push({
+      symbol: sym,
+      shares: n,
+      price,
+      value,
+      weight: endValue > 0 ? value / endValue : 0,
+      score: sym === PARK ? null : panel.stocks[sym]?.score[iN] ?? null,
+    });
+  }
+  holdings.sort((a, b) => b.value - a.value);
+
+  const signal = decide(panel, iN, params.picks);
+  const benchmarks: Record<string, number[]> = {};
+  const benchMetrics: Record<string, Metrics> = {};
+  for (const [name, closes] of Object.entries(panel.benchmarks)) {
+    const path = benchmarkPath(closes, i0, iN, params.capital, name);
+    benchmarks[name] = path;
+    benchMetrics[name] = computeMetrics(path);
+  }
+
+  return {
+    weeks: weeks.slice(i0, iN + 1),
+    equity,
+    benchmarks,
+    metrics: { strategy: computeMetrics(equity), benchmarks: benchMetrics },
+    trades,
+    totalCost: trades.reduce((s, t) => s + t.cost, 0),
+    holdings,
+    cash: port.cash,
+    endValue,
+    nextPicks: signal.picks.map((p) => ({ ...p, weight: 1 / params.picks })),
+    nextParkedWeight: signal.target[PARK] ?? 0,
+  };
+}

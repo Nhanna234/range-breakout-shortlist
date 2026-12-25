@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { INDEX_NAMES } from "@/lib/universes";
 import SortableTable, { type Column } from "@/components/SortableTable";
 import { SORTINO_CAP } from "@/lib/weekly";
+import BacktestPanel from "@/components/BacktestPanel";
 
 type Row = {
   symbol: string;
@@ -51,7 +52,7 @@ type WeeklyResponse = {
   error?: string;
 };
 
-type Tab = "monthly" | "weekly";
+type Tab = "monthly" | "weekly" | "backtest";
 
 const fmt = (v: number | null | undefined, d = 2) =>
   v == null || !Number.isFinite(v) ? "—" : v.toLocaleString("en-IN", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -231,6 +232,7 @@ export default function Page() {
         Exit = monthly close below the 12M EMA. Drop = monthly close below the level.
       </p>
 
+      {tab !== "backtest" && (
       <div className="mt-4 flex flex-wrap items-end gap-4">
         <label className="text-sm">
           Index
@@ -252,12 +254,13 @@ export default function Page() {
           Re-entry (months)
           <input type="number" className="ml-2 w-20 rounded border px-2 py-1" value={reentry} min={0} max={12} onChange={(e) => setReentry(Number(e.target.value))} />
         </label>
-        {tab === "monthly" ? (
+        {tab === "monthly" && (
           <label className="text-sm">
             <input type="checkbox" className="mr-1" checked={onlyOnList} onChange={(e) => setOnlyOnList(e.target.checked)} />
             Only on list
           </label>
-        ) : (
+        )}
+        {tab === "weekly" && (
           <label className="text-sm">
             <input type="checkbox" className="mr-1" checked={weeklyOnlyAbove} onChange={(e) => setWeeklyOnlyAbove(e.target.checked)} />
             Only close above 10W EMA
@@ -268,11 +271,15 @@ export default function Page() {
           <button className="rounded border px-3 py-1 text-sm" onClick={downloadCsv} disabled={!monthlyRows.length}>Download CSV</button>
         )}
       </div>
+      )}
 
       <div className="mt-6 flex gap-1 border-b">
         {tabButton("monthly", "Monthly shortlist")}
         {tabButton("weekly", "Weekly: above 10W EMA")}
+        {tabButton("backtest", "Backtest")}
       </div>
+
+      {tab === "backtest" && <BacktestPanel />}
 
       {tab === "monthly" && (
         <>

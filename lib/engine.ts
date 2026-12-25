@@ -93,9 +93,14 @@ export function findConsolidation(
 }
 
 /** Run the monthly state machine over the full history. */
+/**
+ * Shortlist state for the bars. The state at month t uses only bars up to t, so when `trace` is
+ * given it is filled with the on-list flag for every month (point-in-time, no look-ahead).
+ */
 export function evaluateShortlist(
   bars: MonthBar[],
   params: EngineParams = DEFAULT_PARAMS,
+  trace?: boolean[],
 ): ShortlistResult {
   const cl = bars.map((b) => b.close);
   const months = bars.map((b) => b.month);
@@ -106,6 +111,8 @@ export function evaluateShortlist(
     latestClose: cl[n - 1] ?? null, ema: null, pctAboveEma: null,
     lastEvent: null, events: [], bars: n,
   };
+  if (trace) trace.length = n;
+  if (trace) trace.fill(false);
   if (n < params.minBaseMonths + 2) return empty;
 
   const e = ema(cl, params.emaSpan);
@@ -166,6 +173,7 @@ export function evaluateShortlist(
       pivot = cand.pivot; pivotIdx = cand.pivotIdx; breakoutIdx = cand.breakoutIdx;
       events.push({ month: months[t], event: "ADD pattern present, above 12M EMA" });
     }
+    if (trace) trace[t] = onList;
   }
 
   const last = n - 1;

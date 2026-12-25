@@ -1,0 +1,300 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { INDEX_NAMES } from "@/lib/universes";
+import SortableTable, { type Column } from "@/components/SortableTable";
+import { runBacktest, PARK, type BacktestResult, type Metrics, type Panel, type Trade, type Holding } from "@/lib/backtest";
+import { RISK_FREE_ANNUAL } from "@/lib/weekly";
+
+type SubTab = "settings" | "rules" | "results" | "holdings" | "trades";
+
+const inr = (v: number) => v.toLocaleString("en-IN", { maximumFractionDigits: 0 });
+const pct = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(d)}%`);
+const num = (v: number | null | undefined, d = 2) => (v == null || !Number.isFinite(v) ? "—" : v.toFixed(d));
+
+const HOLDING_COLUMNS: Column<Holding>[] = [
+  { key: "symbol", label: "Symbol", value: (h) => h.symbol, render: (h) => <span className="font-medium">{h.symbol === PARK ? "LiquidBees (parked)" : h.symbol}</span> },
+  { key: "shares", label: "Units / shares", align: "right", value: (h) => h.shares, render: (h) => h.shares.toFixed(2) },
+  { key: "price", label: "Price", align: "right", value: (h) => h.price, render: (h) => num(h.price) },
+  { key: "value", label: "Value (₹)", align: "right", value: (h) => h.value, render: (h) => inr(h.value) },
+  { key: "weight", label: "Weight", align: "right", value: (h) => h.weight, render: (h) => pct(h.weight) },
+  { key: "score", label: "Sortino (52W)", align: "right", value: (h) => h.score, render: (h) => num(h.score) },
+];
+
+const TRADE_COLUMNS: Column<Trade>[] = [
+  { key: "week", label: "Week (Mon)", value: (t) => t.week },
+  { key: "symbol", label: "Symbol", value: (t) => t.symbol, render: (t) => <span className="font-medium">{t.symbol}</span> },
+  { key: "side", label: "Side", value: (t) => t.side },
+  { key: "value", label: "Value (₹)", align: "right", value: (t) => t.value, render: (t) => inr(t.value) },
+  { key: "cost", label: "Cost (₹)", align: "right", value: (t) => t.cost, render: (t) => inr(t.cost) },
+];
+
+const PICK_COLUMNS: Column<{ symbol: string; score: number; weight: number }>[] = [
+  { key: "symbol", label: "Symbol", value: (p) => p.symbol, render: (p) => <span className="font-medium">{p.symbol}</span> },
+  { key: "score", label: "Sortino (52W)", align: "right", value: (p) => p.score, render: (p) => num(p.score) },
+  { key: "weight", label: "Target weight", align: "right", value: (p) => p.weight, render: (p) => pct(p.weight) },
+];
+
+function MetricsTable({ result }: { result: BacktestResult }) {
+  const benchNames = Object.keys(result.metrics.benchmarks);
+  const cols = ["Strategy", ...benchNames];
+  const all: Metrics[] = [result.metrics.strategy, ...benchNames.map((n) => result.metrics.benchmarks[n])];
+  const rows: { label: string; get: (m: Metrics) => string }[] = [
+    { label: "Total return", get: (m) => pct(m.totalReturn) },
+    { label: "CAGR", get: (m) => pct(m.cagr) },
+    { label: "Volatility (annual)", get: (m) => pct(m.vol) },
+    { label: "Sharpe (rf 6.5%)", get: (m) => num(m.sharpe) },
+    { label: "Sortino (rf 6.5%)", get: (m) => num(m.sortino) },
+    { label: "Max drawdown", get: (m) => pct(m.maxDrawdown) },
+    { label: "Calmar", get: (m) => num(m.calmar) },
+    { label: "Years", get: (m) => num(m.years, 1) },
+  ];
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-sm">
+        <thead>
+          <tr className="border-b text-left">
+            <th className="py-2 pr-3">Metric</th>
+            {cols.map((c) => <th key={c} className="py-2 pr-3 text-right">{c}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.label} className="border-b">
+              <td className="py-1 pr-3">{r.label}</td>
+              {all.map((m, i) => <td key={i} className="py-1 pr-3 text-right">{r.get(m)}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function EquityChart({ result }: { result: BacktestResult }) {
+  const series: { name: string; values: number[]; color: string; dash?: boolean }[] = [
+    { name: "Strategy", values: result.equity, color: "#2563eb" },
+    ...Object.entries(result.benchmarks).map(([name, values], i) => ({
+      name,
+      values,
+      color: i === 0 ? "#f97316" : "#16a34a",
+      dash: true,
+    })),
+  ];
+  const W = 800;
+  const H = 300;
+  const P = 40;
+  const all = series.flatMap((s) => s.values);
+  const lo = Math.min(...all);
+  const hi = Math.max(...all);
+  const n = result.weeks.length;
+  const x = (i: number) => P + (i / Math.max(n - 1, 1)) * (W - 2 * P);
+  const y = (v: number) => H - P - ((v - lo) / Math.max(hi - lo, 1e-9)) * (H - 2 * P);
+
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="Equity curve">
+        <line x1={P} y1={H - P} x2={W - P} y2={H - P} stroke="#9ca3af" />
+        <line x1={P} y1={P} x2={P} y2={H - P} stroke="#9ca3af" />
+        <text x={P} y={P - 8} fontSize="11" fill="#6b7280">₹{inr(hi)}</text>
+        <text x={P} y={H - P + 14} fontSize="11" fill="#6b7280">₹{inr(lo)}</text>
+        <text x={P} y={H - 8} fontSize="11" fill="#6b7280">{result.weeks[0]}</text>
+        <text x={W - P} y={H - 8} fontSize="11" fill="#6b7280" textAnchor="end">{result.weeks[n - 1]}</text>
+        {series.map((s) => (
+          <polyline
+            key={s.name}
+            fill="none"
+            stroke={s.color}
+            strokeWidth={s.name === "Strategy" ? 2 : 1.5}
+            strokeDasharray={s.dash ? "5 4" : undefined}
+            points={s.values.map((v, i) => `${x(i)},${y(v)}`).join(" ")}
+          />
+        ))}
+      </svg>
+      <div className="mt-2 flex flex-wrap gap-4 text-sm">
+        {series.map((s) => (
+          <span key={s.name} className="flex items-center gap-2">
+            <span className="inline-block h-0.5 w-6" style={{ background: s.color }} />
+            {s.name}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function BacktestPanel() {
+  const [sub, setSub] = useState<SubTab>("settings");
+  const [index, setIndex] = useState("Nifty 50");
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [start, setStart] = useState("2016-01-04");
+  const [end, setEnd] = useState("");
+  const [capital, setCapital] = useState(1000000);
+  const [picks, setPicks] = useState(10);
+  const [costs, setCosts] = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+    setPanel(null);
+    setPanelError(null);
+    fetch(`/api/backtest?index=${encodeURIComponent(index)}`)
+      .then((r) => r.json())
+      .then((j) => {
+        if (j.error) setPanelError(j.error);
+        else setPanel(j as Panel);
+      })
+      .catch((e) => setPanelError(String(e)))
+      .finally(() => setLoading(false));
+  }, [index]);
+
+  // Default end date: the last week in the panel. Start date is clamped into the panel range.
+  useEffect(() => {
+    if (!panel) return;
+    const first = panel.weeks[0];
+    const last = panel.weeks[panel.weeks.length - 1];
+    setEnd((e) => (e && e <= last ? e : last));
+    setStart((s) => (s < first ? first : s > last ? first : s));
+  }, [panel]);
+
+  const result = useMemo<{ value: BacktestResult | null; error: string | null }>(() => {
+    if (!panel || !start || !end) return { value: null, error: null };
+    try {
+      return { value: runBacktest(panel, { start, end, capital, picks, costs }), error: null };
+    } catch (e) {
+      return { value: null, error: (e as Error).message };
+    }
+  }, [panel, start, end, capital, picks, costs]);
+
+  const tabBtn = (t: SubTab, label: string) => (
+    <button
+      type="button"
+      onClick={() => setSub(t)}
+      className={`rounded-t border px-4 py-2 text-sm ${sub === t ? "border-b-white bg-white font-semibold" : "bg-gray-50 text-gray-600"}`}
+    >
+      {label}
+    </button>
+  );
+
+  const r = result.value;
+
+  return (
+    <section className="mt-4">
+      <div className="flex gap-1 border-b">
+        {tabBtn("settings", "Settings")}
+        {tabBtn("rules", "Rules")}
+        {tabBtn("results", "Results")}
+        {tabBtn("holdings", "Present holdings")}
+        {tabBtn("trades", "Trades")}
+      </div>
+
+      {sub === "settings" && (
+        <div className="mt-4 space-y-4">
+          <div className="flex flex-wrap items-end gap-4">
+            <label className="text-sm">
+              Index (stock universe)
+              <select className="ml-2 rounded border px-2 py-1" value={index} onChange={(e) => setIndex(e.target.value)}>
+                {INDEX_NAMES.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </label>
+            <label className="text-sm">
+              Start date
+              <input type="date" className="ml-2 rounded border px-2 py-1" value={start} min={panel?.weeks[0]} max={panel?.weeks[panel.weeks.length - 1]} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label className="text-sm">
+              End date
+              <input type="date" className="ml-2 rounded border px-2 py-1" value={end} min={panel?.weeks[0]} max={panel?.weeks[panel.weeks.length - 1]} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+            <label className="text-sm">
+              Capital (₹)
+              <input type="number" className="ml-2 w-40 rounded border px-2 py-1" value={capital} min={1000} step={10000} onChange={(e) => setCapital(Number(e.target.value))} />
+            </label>
+            <label className="text-sm">
+              Stocks to hold
+              <input type="number" className="ml-2 w-20 rounded border px-2 py-1" value={picks} min={1} max={50} onChange={(e) => setPicks(Number(e.target.value))} />
+            </label>
+            <label className="text-sm">
+              <input type="checkbox" className="mr-1" checked={costs} onChange={(e) => setCosts(e.target.checked)} />
+              Include Zerodha-style transaction costs
+            </label>
+          </div>
+          <div className="text-sm text-gray-700">
+            Rebalance: weekly · Weighting: equal · Parking: LiquidBees · Benchmarks: Nifty 50 and Nifty 500 (price index)
+          </div>
+          {loading && <p className="text-sm text-gray-600">Loading {index} data…</p>}
+          {panelError && <p className="text-sm text-red-600">{panelError}</p>}
+          {result.error && <p className="text-sm text-red-600">{result.error}</p>}
+          {panel && (
+            <p className="text-sm text-gray-600">
+              Data: {panel.weeks[0]} to {panel.weeks[panel.weeks.length - 1]} · {Object.keys(panel.stocks).length} stocks with eligible weeks · built {new Date(panel.generatedAt).toLocaleString("en-IN")}
+            </p>
+          )}
+        </div>
+      )}
+
+      {sub === "rules" && (
+        <div className="mt-4 max-w-3xl space-y-3 text-sm">
+          <p><strong>Universe:</strong> the stocks in the selected index, using today&apos;s constituent list.</p>
+          <p><strong>Eligibility each week:</strong> the stock is on the monthly consolidation-breakout shortlist (using only completed months before that week) <em>and</em> its last completed weekly close is above its 10-week EMA.</p>
+          <p><strong>Ranking:</strong> eligible stocks are sorted by the annualised 52-week Sortino ratio, with a risk-free rate of 6.5% a year.</p>
+          <p><strong>Portfolio:</strong> the top {picks} stocks, each {(100 / picks).toFixed(0)}% of the portfolio. Any unfilled slots are parked in LiquidBees.</p>
+          <p><strong>Timing:</strong> the signal is taken at the close of week <em>t</em>. Trades are made at the close of week <em>t+1</em>. Rebalancing happens every week.</p>
+          <p><strong>Costs:</strong> STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those charges, and the ₹15.34 DP charge per stock sold. Brokerage on delivery is zero. Check these rates against Zerodha&apos;s charges page.</p>
+          <p><strong>Benchmarks:</strong> Nifty 50 and Nifty 500 price indices (dividends excluded), bought and held from the start date.</p>
+          <p className="rounded border border-amber-300 bg-amber-50 p-3">
+            <strong>Known limits:</strong> (1) Survivorship bias: the stock lists are today&apos;s constituents, so stocks that were removed from an index earlier are left out. This flatters the results. (2) Fractional shares are assumed. (3) Yahoo prices are adjusted for splits and bonuses; the Yahoo history for old or delisted stocks may be incomplete. (4) The first signal needs a monthly base, so the early years of data are not traded.
+          </p>
+          <p className="text-gray-600">Risk-free rate used for Sharpe and Sortino: {(RISK_FREE_ANNUAL * 100).toFixed(1)}% a year.</p>
+        </div>
+      )}
+
+      {sub === "results" && (
+        <div className="mt-4 space-y-6">
+          {!r && <p className="text-sm text-gray-600">{result.error ? "Fix the settings to see results." : "Load the data first."}</p>}
+          {r && (
+            <>
+              <p className="text-sm text-gray-700">
+                {r.weeks[0]} to {r.weeks[r.weeks.length - 1]} · Capital ₹{inr(capital)} → ₹{inr(r.endValue)} · Costs paid ₹{inr(r.totalCost)} · {r.trades.length} trades
+              </p>
+              <EquityChart result={r} />
+              <MetricsTable result={r} />
+            </>
+          )}
+        </div>
+      )}
+
+      {sub === "holdings" && (
+        <div className="mt-4 space-y-6">
+          {!r && <p className="text-sm text-gray-600">{result.error ?? "Load the data first."}</p>}
+          {r && (
+            <>
+              <div>
+                <h2 className="font-semibold">Holdings at {r.weeks[r.weeks.length - 1]}</h2>
+                <p className="text-sm text-gray-700">Portfolio value ₹{inr(r.endValue)} · cash ₹{inr(r.cash)}</p>
+                <SortableTable rows={r.holdings} columns={HOLDING_COLUMNS} rowKey={(h) => h.symbol} defaultSort={{ key: "weight", dir: "desc" }} />
+              </div>
+              <div>
+                <h2 className="font-semibold">Signal for the next week</h2>
+                <p className="text-sm text-gray-700">
+                  {r.nextPicks.length} stocks qualify. {r.nextParkedWeight > 0 ? `${(r.nextParkedWeight * 100).toFixed(0)}% goes to LiquidBees.` : "All slots are filled."}
+                </p>
+                <SortableTable rows={r.nextPicks} columns={PICK_COLUMNS} rowKey={(p) => p.symbol} defaultSort={{ key: "score", dir: "desc" }} />
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {sub === "trades" && (
+        <div className="mt-4">
+          {!r && <p className="text-sm text-gray-600">{result.error ?? "Load the data first."}</p>}
+          {r && (r.trades.length === 0
+            ? <p className="text-sm text-gray-600">No trades in this period.</p>
+            : <SortableTable rows={r.trades} columns={TRADE_COLUMNS} rowKey={(t) => `${t.week}|${t.symbol}|${t.side}|${t.value.toFixed(2)}`} defaultSort={{ key: "week", dir: "desc" }} />
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

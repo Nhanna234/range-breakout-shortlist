@@ -6,7 +6,7 @@ import { weeklyMetrics, type WeeklyMetrics } from "./weekly";
 export type Row = ShortlistResult & { symbol: string; error?: string };
 export type WeeklyRow = WeeklyMetrics & { symbol: string; error?: string };
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {

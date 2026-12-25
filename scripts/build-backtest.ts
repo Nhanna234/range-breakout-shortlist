@@ -1,0 +1,79 @@
+// Builds the weekly backtest panel for every index: data/backtests/<slug>.json.
+// Downloads full weekly and monthly history from Yahoo Finance for every unique symbol, plus
+// LiquidBees and the benchmarks. Slow (roughly 2 requests per stock): run it on demand or from
+// the "Backtest data" GitHub Action, not on every page load.
+//   npm run build-backtest
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fetchMonthly, fetchWeekly, fetchWeeklyYahoo } from "../lib/yahoo";
+import { buildPanel, symbolSeries, type SymbolSeries } from "../lib/panel";
+import { mapLimit } from "../lib/shortlist";
+import { slugOf } from "../lib/shortlist";
+import type { WeekBar } from "../lib/weekly";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const universes = JSON.parse(readFileSync(join(root, "data", "universes.json"), "utf8")) as Record<string, unknown>;
+const outDir = join(root, "data", "backtests");
+mkdirSync(outDir, { recursive: true });
+
+const BENCHMARKS: Record<string, string> = {
+  "Nifty 50": "^NSEI",
+  "Nifty 500": "^CRSLDX",
+};
+const PARK_SYMBOL = "LIQUIDBEES.NS";
+
+const indices = Object.entries(universes)
+  .filter(([k, v]) => !k.startsWith("_") && Array.isArray(v) && v.length > 0)
+  .map(([k, v]) => [k, v as string[]] as const);
+
+async function main() {
+  const unique = [...new Set(indices.flatMap(([, s]) => s))];
+  console.log(`Fetching full history for ${unique.length} unique symbols across ${indices.length} indices`);
+  const started = Date.now();
+
+  const results = await mapLimit(unique, 8, async (symbol): Promise<[string, SymbolSeries | null, string | null]> => {
+    try {
+      const [weekly, monthly] = await Promise.all([
+        fetchWeekly(symbol, { range: "max" }),
+        fetchMonthly(symbol),
+      ]);
+      return [symbol, symbolSeries(weekly, monthly), null];
+    } catch (e) {
+      return [symbol, null, (e as Error).message];
+    }
+  });
+
+  const series = new Map<string, SymbolSeries>();
+  let failed = 0;
+  for (const [symbol, s, err] of results) {
+    if (err) failed++;
+    if (s) series.set(symbol, s);
+  }
+  console.log(`Done in ${Math.round((Date.now() - started) / 1000)}s: ${series.size} with eligible weeks, ${failed} failed to load`);
+  if (failed > unique.length / 2) {
+    throw new Error(`${failed} of ${unique.length} symbols failed; not overwriting backtest data`);
+  }
+
+  const liquidbees: WeekBar[] = await fetchWeeklyYahoo(PARK_SYMBOL, { range: "max" });
+  const benchmarks: Record<string, WeekBar[]> = {};
+  for (const [name, ySym] of Object.entries(BENCHMARKS)) {
+    benchmarks[name] = await fetchWeeklyYahoo(ySym, { range: "max" });
+  }
+
+  const generatedAt = new Date().toISOString();
+  for (const [index, symbols] of indices) {
+    const panel = buildPanel(index, symbols, series, liquidbees, benchmarks, generatedAt);
+    writeFileSync(join(outDir, `${slugOf(index)}.json`), JSON.stringify(panel) + "\n");
+    console.log(`${index}: ${Object.keys(panel.stocks).length} stocks, ${panel.weeks.length} weeks`);
+  }
+  writeFileSync(
+    join(outDir, "index.json"),
+    JSON.stringify({ generatedAt, indices: indices.map(([k]) => k) }, null, 1) + "\n",
+  );
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

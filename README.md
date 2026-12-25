@@ -94,3 +94,16 @@ Ranking is by the annualised Sortino ratio over the last 52 weekly returns, with
 Weekly data is fetched live for the monthly list when the tab opens. It is not in the daily snapshot yet.
 
 Every column in both tables can be sorted by clicking its heading. Empty values always sort last.
+
+## Backtest tab
+
+Weekly-rebalanced, equal-weight backtest of the monthly shortlist + weekly 10W EMA rules:
+
+- Eligible each week: on the monthly shortlist (as of the last completed month before that week) and weekly close above the 10W EMA. Ranked by 52W Sortino (6.5% risk-free). Top 10 are held, 10% each.
+- Signal at the close of week t, trades at the close of week t+1. Unfilled slots and leftover cash go to LiquidBees.
+- Costs (on by default), from `lib/costs.ts`: STT 0.1% on buys and sells, stamp duty 0.015% on buys, NSE and SEBI charges, 18% GST on those, Rs 15.34 DP per stock sold. Zero brokerage on delivery. Check the rates against Zerodha's charges page.
+- Benchmarks: Nifty 50 (`^NSEI`) and Nifty 500 (`^CRSLDX`) price indices, bought and held from the start date.
+
+The simulation runs in the browser from a weekly panel per index (`data/backtests/*.json`), so start/end date, capital, stock count and costs can change without rebuilding. Build the panels with `npm run build-backtest` (about two requests per stock, so slow) or the "Backtest data" workflow, which runs weekly and on demand.
+
+Known limits: survivorship bias (today's index constituents are used for past periods, which flatters results); fractional shares; Yahoo history can be incomplete for old or delisted stocks; the first years are spent building the monthly base before any trade.
